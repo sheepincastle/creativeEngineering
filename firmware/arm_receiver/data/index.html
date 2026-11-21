@@ -295,6 +295,7 @@
     }
     .btn:hover { filter: brightness(1.1); }
     .btn:active { transform: translateY(1px); }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; filter: none; transform: none; }
     .btn-primary { background: var(--primary); color: #0b1120; }
     .btn-accent { background: var(--accent); color: #0b1120; }
     .btn-warn { background: var(--warn); color: #0b1120; }
@@ -375,6 +376,30 @@
       border-radius: 10px;
       padding: 12px 14px;
     }
+
+    /* 캘리브레이션 BOOT 버튼 대기 / 진행 안내 배너 */
+    .calib-banner {
+      display: none;
+      border-radius: 10px;
+      padding: 12px 14px;
+      border: 1.5px solid var(--primary);
+      background: var(--primary-dim);
+      gap: 4px;
+      flex-direction: column;
+    }
+    .calib-banner.active { display: flex; }
+    .calib-banner.waiting {
+      border-color: var(--warn);
+      background: var(--warn-dim);
+      animation: pulseWarn 1.4s infinite ease-in-out;
+    }
+    .calib-banner-title { font-size: 0.92rem; font-weight: 800; color: var(--text); }
+    .calib-banner-sub { font-size: 0.78rem; color: var(--text-muted); }
+    .calib-banner-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    @keyframes pulseWarn {
+      0%, 100% { box-shadow: 0 0 0 rgba(245, 158, 11, 0); }
+      50% { box-shadow: 0 0 14px rgba(245, 158, 11, 0.35); }
+    }
   </style>
 </head>
 <body>
@@ -390,6 +415,9 @@
           <div id="wsDot" class="dot"></div>
           <span id="wsStatusText">연결 대기중</span>
         </div>
+        <button id="btnCalibQuick" class="btn btn-accent" style="padding: 6px 12px; font-size: 0.78rem;" onclick="triggerCalibration()">
+          🔄 재캘리브레이션
+        </button>
         <button id="btnPauseQuick" class="btn btn-warn" style="padding: 6px 12px; font-size: 0.78rem;" onclick="sendCmd('toggle_pause')">
           ⏸️ 일시정지 / 잠금 토글
         </button>
@@ -399,7 +427,7 @@
     <!-- 상단 핵심 상태 요약 바 (모든 탭 공통 표시) -->
     <div class="quick-status-bar">
       <div class="status-pill">
-        <span id="pillOnlineLabel">발 FSR 입력 상태</span>
+        <span>발 FSR 입력 상태</span>
         <span id="pillOnline" class="val val-info">대기중</span>
       </div>
       <div class="status-pill">
@@ -413,6 +441,19 @@
       <div class="status-pill">
         <span>과부하(Stall) 보호</span>
         <span id="pillStall" class="val val-ok">정상 (해제)</span>
+      </div>
+    </div>
+
+    <!-- 캘리브레이션 BOOT 버튼 대기 / 진행 안내 배너 -->
+    <div id="calibBanner" class="calib-banner">
+      <div class="calib-banner-row">
+        <div>
+          <div id="calibBannerTitle" class="calib-banner-title"></div>
+          <div id="calibBannerSub" class="calib-banner-sub"></div>
+        </div>
+        <button class="btn btn-danger" style="padding: 6px 12px; font-size: 0.76rem; flex-shrink: 0;" onclick="sendCmd('toggle_pause')">
+          ❌ 보정 취소
+        </button>
       </div>
     </div>
 
@@ -443,7 +484,7 @@
             <div class="metric-box">
               <div class="metric-label">압력 목표 각도 (Desired)</div>
               <div id="m1Desired" class="metric-val">0°</div>
-              <div class="metric-sub">FSR 1 압력: <span id="m1Pressure">0</span> / 4095</div>
+              <div class="metric-sub">FSR 1: <span id="m1Pressure">0</span> / <span id="m1Pmax">4095</span> (<span id="m1Pct">0</span>%)</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">플렉스 현재 각도 (Current)</div>
@@ -495,7 +536,7 @@
             <div class="metric-box">
               <div class="metric-label">압력 목표 각도 (Desired)</div>
               <div id="m2Desired" class="metric-val">0°</div>
-              <div class="metric-sub">FSR 2 압력: <span id="m2Pressure">0</span> / 4095</div>
+              <div class="metric-sub">FSR 2: <span id="m2Pressure">0</span> / <span id="m2Pmax">4095</span> (<span id="m2Pct">0</span>%)</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">플렉스 현재 각도 (Current)</div>
@@ -585,7 +626,7 @@
               <span class="param-title">1. 발 압력 센서 EMA 필터 계수 (ema_alpha)</span>
               <span id="val_ema_alpha" class="param-badge">0.25</span>
             </div>
-            <p id="emaAlphaDesc" class="param-desc">낮을수록 노이즈 억제력이 커져 부드러워지고, 높을수록 발 압력 변화에 즉각 반응합니다. (팔 ESP32 내부에서 즉시 적용됨)</p>
+            <p class="param-desc">낮을수록 노이즈 억제력이 커져 부드러워지고, 높을수록 발 압력 변화에 즉각 반응합니다. (팔 ESP32 내부에서 즉시 적용됨)</p>
             <div class="slider-row">
               <input type="range" id="rng_ema_alpha" min="0.05" max="0.95" step="0.05" value="0.25" oninput="syncParamUI('ema_alpha', this.value)" onchange="applyParam('set_alpha', this.value)">
               <input type="number" id="num_ema_alpha" min="0.05" max="0.95" step="0.05" value="0.25" onchange="syncParamUI('ema_alpha', this.value); applyParam('set_alpha', this.value)">
@@ -660,27 +701,54 @@
               </div>
             </div>
           </div>
+
+          <!-- 6. 사용자 FSR 최대 압력 기준값 (fsr_max_pressure) -->
+          <div class="param-item">
+            <div class="param-top">
+              <span class="param-title">6. 사용자 FSR 최대 압력 기준값 (fsr_max_pressure)</span>
+              <span id="val_fsr_max" class="param-badge">FSR1: 4095</span>
+            </div>
+            <p class="param-desc">사용자가 평상시 최대로 밟을 때 나오는 압력값을 100% 풀스케일(최대 굴곡 각도)로 설정해, 낮은 압력에서도 LUT 전체 가동범위를 온전히 쓰도록 조정합니다.</p>
+            <div style="display:flex; flex-direction:column; gap:8px; margin-top:6px;">
+              <div class="slider-row">
+                <span style="font-size:0.78rem; width:130px; color:var(--text-muted);">1번 FSR 최대치:</span>
+                <input type="range" id="rng_pmax1" min="100" max="4095" step="10" value="4095" oninput="syncPmaxUI(1, this.value)" onchange="applyPmax(1, this.value)">
+                <input type="number" id="num_pmax1" min="100" max="4095" step="10" value="4095" onchange="syncPmaxUI(1, this.value); applyPmax(1, this.value)">
+              </div>
+              <div class="slider-row" id="pmax2Row">
+                <span style="font-size:0.78rem; width:130px; color:var(--text-muted);">2번 FSR 최대치:</span>
+                <input type="range" id="rng_pmax2" min="100" max="4095" step="10" value="4095" oninput="syncPmaxUI(2, this.value)" onchange="applyPmax(2, this.value)">
+                <input type="number" id="num_pmax2" min="100" max="4095" step="10" value="4095" onchange="syncPmaxUI(2, this.value); applyPmax(2, this.value)">
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
-      <!-- 6. 비휘발성 메모리(NVS) 저장 및 플렉스 캘리브레이션 카드 -->
+      <!-- 7. 비휘발성 메모리(NVS) 저장 및 캘리브레이션 카드 -->
       <div class="card">
         <div class="card-header">
           <h2>캘리브레이션 & 비휘발성 메모리(Flash NVS) 관리</h2>
           <span class="sub-tag">전원 재부팅 후에도 유지</span>
         </div>
         <div class="btn-grid">
-          <button class="btn btn-accent" id="btnStartCalib" onclick="triggerCalibration()">
-            🔄 플렉스 센서 순차 보정 시작 (2번→1번)
+          <button class="btn btn-accent btn-full" id="btnStartCalib" onclick="triggerCalibration()">
+            🔄 전체 재캘리브레이션 (BOOT 확인 → 한계각 + 5초 압력곡선)
           </button>
-          <button class="btn btn-warn" onclick="sendCmd('reset_lut')">
+          <button class="btn btn-accent" id="btnCalibFlex" onclick="triggerFlexCalibration()">
+            🦾 모터 한계각(플렉스)만 재보정 (30ms/° 스윕)
+          </button>
+          <button class="btn btn-accent" id="btnCalibFsr" onclick="triggerFsrCalibration()">
+            🦶 사용자 압력 곡선만 재보정 (영점 + 5초 램프)
+          </button>
+          <button class="btn" id="btnZeroFsr" onclick="sendCmd('zero_fsr')">
+            ⚖️ FSR 무부하 영점만 재보정
+          </button>
+          <button class="btn btn-warn" id="btnResetLut" onclick="sendCmd('reset_lut')">
             📐 arccos 기본 LUT로 초기화
           </button>
-          <button class="btn btn-full" id="btnZeroFsr" onclick="sendCmd('zero_fsr')">
-            ⚖️ FSR 무부하 영점 재보정 (발 뗀 상태에서 클릭)
-          </button>
-          <button class="btn btn-primary btn-full" onclick="sendCmd('save_nvs')">
-            💾 모든 파라미터(1~5) 및 가변 단계 LUT 비휘발성 메모리(NVS) 영구 저장
+          <button class="btn btn-primary btn-full" id="btnSaveNvs" onclick="sendCmd('save_nvs')">
+            💾 모든 파라미터(1~6) 및 LUT·압력 범위 NVS 영구 저장
           </button>
         </div>
       </div>
@@ -702,7 +770,7 @@
         <div id="terminalBox" class="terminal-box"></div>
 
         <div class="terminal-controls">
-          <input type="text" id="manualCmdInput" class="cmd-input" placeholder='수동 명령 입력 (예: {"cmd":"get_config"} 또는 start_calib, zero_fsr, save_nvs, toggle_pause)' onkeydown="if(event.key==='Enter') sendManualCmd()">
+          <input type="text" id="manualCmdInput" class="cmd-input" placeholder='수동 명령 입력 (예: {"cmd":"get_config"} 또는 start_calib, calib_flex, calib_fsr, zero_fsr, save_nvs, toggle_pause)' onkeydown="if(event.key==='Enter') sendManualCmd()">
           <button class="btn btn-primary" onclick="sendManualCmd()">전송</button>
         </div>
       </div>
@@ -734,15 +802,16 @@
       gamma: 0.25,
       stall_safe: 140,
       stall_cut: 150,
-      stall_sec: 5.0
+      stall_sec: 5.0,
+      pmax1: 4095,
+      pmax2: 4095
     };
 
     let state = {
       motors: 2,
-      directFsr: true,
-      p1: 0, des1: 0, a1: 0, dem1: 0, step1: 0, target1: 0, ext1: 0, flx1: 180, cal1: false, stall1: false,
-      p2: 0, des2: 0, a2: 0, dem2: 0, step2: 0, pure2: 0, target2: 0, ext2: 0, flx2: 180, cal2: false, stall2: false,
-      paused: false, calibrating: false, online: false
+      p1: 0, pmax1: 4095, pcal1: false, zero1: 0, des1: 0, a1: 0, dem1: 0, step1: 0, target1: 0, ext1: 0, flx1: 180, cal1: false, stall1: false,
+      p2: 0, pmax2: 4095, pcal2: false, zero2: 0, des2: 0, a2: 0, dem2: 0, step2: 0, pure2: 0, target2: 0, ext2: 0, flx2: 180, cal2: false, stall2: false,
+      paused: false, calibrating: false, calibWait: false, calibMsg: ''
     };
 
     // 탭 전환
@@ -865,38 +934,16 @@
     // 모니터링 UI 갱신
     function renderMonitoring() {
       // 상단 요약 배지
-      const pillOnlineLabel = document.getElementById('pillOnlineLabel');
       const pillOnline = document.getElementById('pillOnline');
-      if (pillOnlineLabel) {
-        pillOnlineLabel.textContent = state.directFsr ? '발 FSR 입력 상태' : '발 송신부 무선링크';
-      }
       if (isSimMode && isWsOpen()) {
         pillOnline.textContent = '🎛️ 웹 가상압력 구동중';
         pillOnline.className = 'val val-warn';
       } else if (isSimMode) {
         pillOnline.textContent = '💻 PC 오프라인 시뮬';
         pillOnline.className = 'val val-warn';
-      } else if (state.directFsr) {
+      } else {
         pillOnline.textContent = '🔌 유선 직결 (50Hz)';
         pillOnline.className = 'val val-ok';
-      } else if (state.online) {
-        pillOnline.textContent = '수신 양호 (50Hz)';
-        pillOnline.className = 'val val-ok';
-      } else {
-        pillOnline.textContent = '타임아웃 (Fail-Safe)';
-        pillOnline.className = 'val val-danger';
-      }
-
-      const emaAlphaDesc = document.getElementById('emaAlphaDesc');
-      if (emaAlphaDesc) {
-        emaAlphaDesc.textContent = state.directFsr
-          ? '낮을수록 노이즈 억제력이 커져 부드러워지고, 높을수록 발 압력 변화에 즉각 반응합니다. (팔 ESP32 내부에서 즉시 적용됨)'
-          : '낮을수록 노이즈 억제력이 커져 부드러워지고, 높을수록 발 압력 변화에 즉각 반응합니다. (발 송신부로 실시간 무선 동기화됨)';
-      }
-
-      const btnZeroFsr = document.getElementById('btnZeroFsr');
-      if (btnZeroFsr) {
-        btnZeroFsr.style.display = state.directFsr ? 'inline-flex' : 'none';
       }
 
       const pillPaused = document.getElementById('pillPaused');
@@ -914,19 +961,28 @@
       }
 
       const pillCalib = document.getElementById('pillCalib');
-      if (state.calibrating) {
-        pillCalib.textContent = '🔄 스윕 보정중...';
+      if (state.calibWait) {
+        pillCalib.textContent = '🔘 BOOT 버튼 대기중';
+        pillCalib.className = 'val val-warn';
+      } else if (state.calibrating) {
+        pillCalib.textContent = '🔄 스윕/측정 진행중...';
         pillCalib.className = 'val val-info';
       } else if (state.motors === 1) {
-        if (state.cal1) {
-          pillCalib.textContent = '✅ 보정 완료 (1모터)';
+        if (state.cal1 && state.pcal1) {
+          pillCalib.textContent = '✅ 플렉스+압력곡선 완료';
           pillCalib.className = 'val val-ok';
+        } else if (state.cal1) {
+          pillCalib.textContent = '✅ 플렉스 완료 (압력 선형)';
+          pillCalib.className = 'val val-ok';
+        } else if (state.pcal1) {
+          pillCalib.textContent = '🦶 압력곡선 보정 (arccos)';
+          pillCalib.className = 'val val-warn';
         } else {
           pillCalib.textContent = '📐 기본 arccos LUT';
           pillCalib.className = 'val val-warn';
         }
       } else if (state.cal1 && state.cal2) {
-        pillCalib.textContent = '✅ 양채널 보정됨';
+        pillCalib.textContent = (state.pcal1 && state.pcal2) ? '✅ 양채널+압력곡선 완료' : '✅ 양채널 플렉스 보정됨';
         pillCalib.className = 'val val-ok';
       } else if (state.cal1 || state.cal2) {
         pillCalib.textContent = '⚠️ 일부 보정됨';
@@ -936,23 +992,76 @@
         pillCalib.className = 'val val-warn';
       }
 
+      const calibActive = !!(state.calibrating || state.calibWait);
+      const calibBanner = document.getElementById('calibBanner');
+      const calibBannerTitle = document.getElementById('calibBannerTitle');
+      const calibBannerSub = document.getElementById('calibBannerSub');
+      if (calibBanner && calibBannerTitle && calibBannerSub) {
+        if (calibActive) {
+          calibBanner.classList.add('active');
+          calibBanner.classList.toggle('waiting', !!state.calibWait);
+          if (state.calibWait) {
+            calibBannerTitle.textContent = `🔘 [준비 대기] ${state.calibMsg || '준비 완료 시 보드의 BOOT 버튼을 누르세요'}`;
+            calibBannerSub.textContent = 'ESP32 보드의 BOOT(GPIO 0) 버튼을 누르면 3초 카운트다운 후 시작됩니다. 취소하려면 우측 [보정 취소] 또는 상단 [일시정지]를 누르세요.';
+          } else {
+            calibBannerTitle.textContent = `🔄 [보정 진행중] ${state.calibMsg || '캘리브레이션 측정이 진행 중입니다...'}`;
+            calibBannerSub.textContent = '중단이 필요하면 보드의 BOOT 버튼, 우측 [보정 취소] 또는 상단 [일시정지]를 누르세요.';
+          }
+        } else {
+          calibBanner.classList.remove('active', 'waiting');
+        }
+      }
+
       const isSingleMotor = state.motors === 1;
       const m2Card = document.getElementById('m2Card');
       const m2SingleNotice = document.getElementById('m2SingleNotice');
       const gammaSingleNotice = document.getElementById('gammaSingleNotice');
+      const pmax2Row = document.getElementById('pmax2Row');
+      const btnCalibQuick = document.getElementById('btnCalibQuick');
       const btnStartCalib = document.getElementById('btnStartCalib');
+      const btnCalibFlex = document.getElementById('btnCalibFlex');
+      const btnCalibFsr = document.getElementById('btnCalibFsr');
+      const btnZeroFsr = document.getElementById('btnZeroFsr');
+      const btnResetLut = document.getElementById('btnResetLut');
+      const simP1Slider = document.getElementById('simP1Slider');
       const simP2Slider = document.getElementById('simP2Slider');
       const simBlock2 = document.getElementById('simBlock2');
       if (m2Card) m2Card.style.opacity = isSingleMotor ? '0.55' : '1';
       if (m2SingleNotice) m2SingleNotice.style.display = isSingleMotor ? 'block' : 'none';
       if (gammaSingleNotice) gammaSingleNotice.style.display = isSingleMotor ? 'block' : 'none';
-      if (simP2Slider) simP2Slider.disabled = isSingleMotor;
-      if (simBlock2) simBlock2.disabled = isSingleMotor;
-      if (btnStartCalib) {
-        btnStartCalib.textContent = isSingleMotor
-          ? '🔄 플렉스 센서 보정 시작 (1번 모터)'
-          : '🔄 플렉스 센서 순차 보정 시작 (2번→1번)';
+      if (pmax2Row) pmax2Row.style.display = isSingleMotor ? 'none' : 'flex';
+      if (simP1Slider) {
+        simP1Slider.max = state.pmax1;
+        if (parseInt(simP1Slider.value) > state.pmax1) {
+          simP1Slider.value = state.pmax1;
+          document.getElementById('simP1Disp').textContent = state.pmax1;
+        }
       }
+      if (simP2Slider) {
+        simP2Slider.disabled = isSingleMotor;
+        simP2Slider.max = state.pmax2;
+        if (parseInt(simP2Slider.value) > state.pmax2) {
+          simP2Slider.value = state.pmax2;
+          document.getElementById('simP2Disp').textContent = state.pmax2;
+        }
+      }
+      if (simBlock2) simBlock2.disabled = isSingleMotor;
+      if (btnCalibQuick) {
+        btnCalibQuick.disabled = calibActive;
+        btnCalibQuick.textContent = state.calibWait
+          ? '🔘 BOOT 대기중'
+          : (state.calibrating ? '🔄 보정 진행중...' : '🔄 재캘리브레이션');
+      }
+      if (btnStartCalib) {
+        btnStartCalib.disabled = calibActive;
+        btnStartCalib.textContent = isSingleMotor
+          ? '🔄 전체 재캘리브레이션 (BOOT 확인 → 1번 한계각 + 5초 압력곡선)'
+          : '🔄 전체 재캘리브레이션 (BOOT 확인 → 2번→1번 + 5초 압력곡선)';
+      }
+      if (btnCalibFlex) btnCalibFlex.disabled = calibActive;
+      if (btnCalibFsr) btnCalibFsr.disabled = calibActive;
+      if (btnZeroFsr) btnZeroFsr.disabled = calibActive;
+      if (btnResetLut) btnResetLut.disabled = calibActive;
 
       const pillStall = document.getElementById('pillStall');
       const hasStall = isSingleMotor ? state.stall1 : (state.stall1 || state.stall2);
@@ -965,7 +1074,10 @@
       }
 
       // 1번 모터 채널 업데이트
+      const pct1 = Math.min(100, Math.round((state.p1 / Math.max(100, state.pmax1)) * 100));
       document.getElementById('m1Pressure').textContent = state.p1;
+      document.getElementById('m1Pmax').textContent = state.pmax1;
+      document.getElementById('m1Pct').textContent = pct1;
       document.getElementById('m1Desired').textContent = state.des1 + '°';
       document.getElementById('m1Current').textContent = state.a1 + '°';
       document.getElementById('m1Demand').textContent = (state.dem1 > 0 ? '+' : '') + state.dem1 + '°';
@@ -974,7 +1086,7 @@
 
       const steps1 = Math.max(2, state.flx1 - state.ext1 + 1);
       document.getElementById('m1LimitText').textContent = `${state.ext1}° ~ ${state.flx1}° (${steps1}단계)`;
-      document.getElementById('m1CalBadge').textContent = state.cal1 ? '✅ 플렉스 선형 보정됨' : '📐 arccos 기본 LUT';
+      document.getElementById('m1CalBadge').textContent = `${state.cal1 ? '✅ 플렉스 보정' : '📐 arccos'} | ${state.pcal1 ? '✅ 33점 압력곡선' : '📏 선형 스케일'}`;
       document.getElementById('m1StallText').textContent = state.stall1 ? `⚠️ 과부하 제한 발동 (${params.stall_safe}°)` : '과부하 없음';
       document.getElementById('m1StallText').style.color = state.stall1 ? 'var(--danger)' : 'var(--text-muted)';
 
@@ -984,7 +1096,10 @@
       document.getElementById('m1DesiredMarker').style.left = `${(state.des1 / 180) * 100}%`;
 
       // 2번 모터 채널 업데이트
+      const pct2 = Math.min(100, Math.round((state.p2 / Math.max(100, state.pmax2)) * 100));
       document.getElementById('m2Pressure').textContent = state.p2;
+      document.getElementById('m2Pmax').textContent = state.pmax2;
+      document.getElementById('m2Pct').textContent = pct2;
       document.getElementById('m2Desired').textContent = state.des2 + '°';
       document.getElementById('m2Current').textContent = state.a2 + '°';
       document.getElementById('m2Demand').textContent = (state.dem2 > 0 ? '+' : '') + state.dem2 + '°';
@@ -994,7 +1109,7 @@
 
       const steps2 = Math.max(2, state.flx2 - state.ext2 + 1);
       document.getElementById('m2LimitText').textContent = `${state.ext2}° ~ ${state.flx2}° (${steps2}단계)`;
-      document.getElementById('m2CalBadge').textContent = state.cal2 ? '✅ 플렉스 선형 보정됨' : '📐 arccos 기본 LUT';
+      document.getElementById('m2CalBadge').textContent = `${state.cal2 ? '✅ 플렉스 보정' : '📐 arccos'} | ${state.pcal2 ? '✅ 33점 압력곡선' : '📏 선형 스케일'}`;
       document.getElementById('m2StallText').textContent = state.stall2 ? `⚠️ 과부하 제한 발동 (${params.stall_safe}°)` : '과부하 없음';
       document.getElementById('m2StallText').style.color = state.stall2 ? 'var(--danger)' : 'var(--text-muted)';
 
@@ -1058,12 +1173,45 @@
       });
     }
 
+    function syncPmaxUI(ch, val) {
+      const clamped = Math.min(4095, Math.max(100, parseInt(val) || 4095));
+      params['pmax' + ch] = clamped;
+      state['pmax' + ch] = clamped;
+      document.getElementById('rng_pmax' + ch).value = clamped;
+      document.getElementById('num_pmax' + ch).value = clamped;
+      const mode1 = state.pcal1 ? '33점곡선' : '선형';
+      const mode2 = state.pcal2 ? '33점곡선' : '선형';
+      document.getElementById('val_fsr_max').textContent = state.motors === 1
+        ? `FSR1: ${params.pmax1} (${mode1})`
+        : `FSR1: ${params.pmax1} (${mode1}) / FSR2: ${params.pmax2} (${mode2})`;
+      renderMonitoring();
+      if (isSimMode && !isWsOpen()) runOfflineSimStep();
+    }
+
+    function applyPmax(ch, val) {
+      const clamped = Math.min(4095, Math.max(100, parseInt(val) || 4095));
+      sendCmd('set_fsr_max', { ch, val: clamped });
+    }
+
     function triggerCalibration() {
       const msg = state.motors === 1
-        ? '플렉스 센서 캘리브레이션(1번 모터) 요청을 전송했습니다.'
-        : '플렉스 센서 순차 캘리브레이션(2번 모터 -> 1번 모터) 요청을 전송했습니다.';
+        ? '전체 캘리브레이션(BOOT 확인 -> 3초 카운트다운 -> 30ms/° 한계각 + 5초 압력곡선 1:1 매칭) 요청을 전송했습니다.'
+        : '전체 캘리브레이션(BOOT 확인 -> 3초 카운트다운 -> 2번→1번 30ms/° 한계각 + 5초 압력곡선 1:1 매칭) 요청을 전송했습니다.';
       appendLog('calib', msg);
       sendCmd('start_calib');
+    }
+
+    function triggerFlexCalibration() {
+      const msg = state.motors === 1
+        ? '모터 한계각(플렉스) 단독 재보정(BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕) 요청을 전송했습니다.'
+        : '듀얼 모터 한계각(플렉스) 단독 재보정(BOOT 확인 -> 3초 카운트다운 -> 2번→1번 30ms/° 스윕) 요청을 전송했습니다.';
+      appendLog('calib', msg);
+      sendCmd('calib_flex');
+    }
+
+    function triggerFsrCalibration() {
+      appendLog('calib', '사용자 FSR 33점 압력 곡선 보정(BOOT 확인 -> 3초 카운트다운 -> 영점 -> 5초 연속 램프) 요청을 전송했습니다.');
+      sendCmd('calib_fsr');
     }
 
     // 명령 전송
@@ -1078,7 +1226,7 @@
           appendLog(state.paused ? 'warn' : 'info', state.paused ? '[LOCK] 시뮬레이션 일시정지 활성화' : '[UNLOCK] 시뮬레이션 구동 재개');
           renderMonitoring();
         } else if (cmd === 'save_nvs') {
-          appendLog('info', '[NVS] 시뮬레이션: 파라미터 및 LUT 저장 명령 확인됨');
+          appendLog('info', '[NVS] 시뮬레이션: 파라미터 및 LUT·압력 범위 저장 명령 확인됨');
         } else if (cmd === 'reset_lut') {
           // 펌웨어 동작과 일치: 기존 탐색된 한계각(ext, flx)은 유지하고 보정 완료 플래그만 해제
           state.cal1 = false; state.cal2 = false;
@@ -1086,6 +1234,14 @@
           renderMonitoring();
         } else if (cmd === 'zero_fsr') {
           appendLog('calib', '[FSR] 시뮬레이션: 유선 직결 FSR 무부하 영점 재보정 명령 확인됨');
+        } else if (cmd === 'start_calib') {
+          appendLog('calib', '[CALIB] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕 + 5초 압력곡선 1:1 매칭 전체 재캘리브레이션 명령 확인됨');
+        } else if (cmd === 'calib_flex') {
+          appendLog('calib', '[CALIB FLEX] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕 모터 한계각 단독 재보정 명령 확인됨');
+        } else if (cmd === 'calib_fsr') {
+          appendLog('calib', '[CALIB FSR] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 5초 연속 램프 측정을 통해 33점 압력 곡선을 생성하는 명령 확인됨');
+        } else if (cmd === 'set_fsr_max') {
+          syncPmaxUI(payload.ch || 1, payload.val || 4095);
         }
       }
     }
@@ -1142,8 +1298,9 @@
     }
 
     // PC 오프라인 가상 시뮬레이션
-    function calcArccosAngle(p, ext, flx) {
-      let u = Math.min(Math.max(p / 4095.0, 0), 1);
+    function calcArccosAngle(p, ext, flx, pMax = 4095) {
+      const safeMax = Math.max(100, pMax || 4095);
+      let u = Math.min(Math.max(p / safeMax, 0), 1);
       let acosIn = Math.min(Math.max(1.0 - 2.0 * u, -1), 1);
       let norm = Math.acos(acosIn) / Math.PI;
       return Math.round(ext + norm * (flx - ext));
@@ -1163,9 +1320,7 @@
           appendLog('warn', '웹 가상 압력 연동(HIL) 모드가 활성화되었습니다. 슬라이더 조작 시 실제 서보모터가 구동됩니다.');
           sendSimPacket(true);
         } else {
-          appendLog('info', state.directFsr
-            ? '웹 가상 압력 모드를 해제하고 유선 직결 FSR 입력으로 복귀합니다.'
-            : '웹 가상 압력 모드를 해제하고 발 송신부 무선 입력으로 복귀합니다.');
+          appendLog('info', '웹 가상 압력 모드를 해제하고 유선 직결 FSR 입력으로 복귀합니다.');
           sendSimPacket(false);
         }
         renderMonitoring();
@@ -1205,8 +1360,8 @@
 
       state.p1 = p1;
       state.p2 = p2;
-      state.des1 = calcArccosAngle(p1, state.ext1, state.flx1);
-      state.des2 = calcArccosAngle(p2, state.ext2, state.flx2);
+      state.des1 = calcArccosAngle(p1, state.ext1, state.flx1, state.pmax1);
+      state.des2 = calcArccosAngle(p2, state.ext2, state.flx2, state.pmax2);
 
       if (!document.getElementById('simBlock1').checked) {
         state.a1 = Math.round(state.a1 * 0.65 + state.des1 * 0.35);
@@ -1280,7 +1435,6 @@
           }
           if (data.type === 'config') {
             if (data.motors !== undefined) state.motors = data.motors;
-            if (data.direct_fsr !== undefined) state.directFsr = !!data.direct_fsr;
             if (data.sim !== undefined) {
               isSimMode = !!data.sim;
               document.getElementById('simEnableChk').checked = isSimMode;
@@ -1306,21 +1460,29 @@
             if (data.ext1 !== undefined) state.ext1 = data.ext1;
             if (data.flx1 !== undefined) state.flx1 = data.flx1;
             if (data.cal1 !== undefined) state.cal1 = data.cal1;
+            if (data.pcal1 !== undefined) state.pcal1 = data.pcal1;
+            if (data.zero1 !== undefined) state.zero1 = data.zero1;
+            if (data.pmax1 !== undefined) syncPmaxUI(1, data.pmax1);
             if (data.ext2 !== undefined) state.ext2 = data.ext2;
             if (data.flx2 !== undefined) state.flx2 = data.flx2;
             if (data.cal2 !== undefined) state.cal2 = data.cal2;
+            if (data.pcal2 !== undefined) state.pcal2 = data.pcal2;
+            if (data.zero2 !== undefined) state.zero2 = data.zero2;
+            if (data.pmax2 !== undefined) syncPmaxUI(2, data.pmax2);
             renderMonitoring();
             return;
           }
 
           // 실시간 텔레메트리 수신 (가상 압력 HIL 연동 중에도 실제 서보/플렉스 상태 갱신)
           if (data.motors !== undefined) state.motors = data.motors;
-          if (data.direct_fsr !== undefined) state.directFsr = !!data.direct_fsr;
           if (data.sim !== undefined && Date.now() - lastSimSendAt > 400) {
             isSimMode = !!data.sim;
             document.getElementById('simEnableChk').checked = isSimMode;
           }
           state.p1      = data.p ?? 0;
+          if (data.pmax1 !== undefined) { state.pmax1 = data.pmax1; params.pmax1 = data.pmax1; }
+          if (data.pcal1 !== undefined) state.pcal1 = !!data.pcal1;
+          if (data.zero1 !== undefined) state.zero1 = data.zero1;
           state.des1    = data.des ?? 0;
           state.a1      = data.a ?? 0;
           state.dem1    = data.dem ?? 0;
@@ -1332,6 +1494,9 @@
           state.stall1  = !!data.stall;
 
           state.p2      = data.p2 ?? 0;
+          if (data.pmax2 !== undefined) { state.pmax2 = data.pmax2; params.pmax2 = data.pmax2; }
+          if (data.pcal2 !== undefined) state.pcal2 = !!data.pcal2;
+          if (data.zero2 !== undefined) state.zero2 = data.zero2;
           state.des2    = data.des2 ?? 0;
           state.a2      = data.a2 ?? 0;
           state.dem2    = data.dem2 ?? 0;
@@ -1345,7 +1510,8 @@
 
           state.paused      = !!data.paused;
           state.calibrating = !!data.calibrating;
-          state.online      = !!data.online;
+          state.calibWait   = !!data.calib_wait;
+          state.calibMsg    = data.calib_msg ?? '';
           renderMonitoring();
         } catch (e) {}
       };
