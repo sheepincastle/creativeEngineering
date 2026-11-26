@@ -3,6 +3,13 @@
 
   let ws = null;
   let isConnected = false;
+  let wsReconnectTimer = null;
+  let usbPort = null;
+  let usbReader = null;
+  let usbWriter = null;
+  let usbConnected = false;
+  let usbKeepAliveTimer = null;
+  let usbDisconnecting = false;
   let isSimMode = false;
   let activeTab = 'monitor'; // 'monitor' | 'params' | 'terminal'
 
@@ -17,12 +24,12 @@
   let stallSafeDemand = 140;
   let stallCutoffDemand = 150;
   let stallProtectSec = 5.0;
-  let pmax1 = 4095;
-  let pmax2 = 4095;
+  let pmax1 = 1500;
+  let pmax2 = 1500;
 
   // 7. 실시간 모니터링 상태 (1번 모터: 1·2번 마디, 2번 모터: 3번 마디)
-  let p1 = 0, zero1 = 0, pcal1 = false, des1 = 0, a1 = 0, dem1 = 0, step1 = 0, target1 = 0, ext1 = 0, flx1 = 180, cal1 = false, stall1 = false;
-  let p2 = 0, zero2 = 0, pcal2 = false, des2 = 0, a2 = 0, dem2 = 0, step2 = 0, pure2 = 0, target2 = 0, ext2 = 0, flx2 = 180, cal2 = false, stall2 = false;
+  let p1 = 0, fsrRaw1 = 0, flexAdc1 = 0, flexOk1 = true, fext1 = 880, fflx1 = 414, zero1 = 0, pcal1 = false, des1 = 0, a1 = 0, dem1 = 0, step1 = 0, target1 = 0, ext1 = 0, flx1 = 180, cal1 = false, stall1 = false;
+  let p2 = 0, fsrRaw2 = 0, flexAdc2 = 0, flexOk2 = true, fext2 = 890, fflx2 = 440, zero2 = 0, pcal2 = false, des2 = 0, a2 = 0, dem2 = 0, step2 = 0, pure2 = 0, target2 = 0, ext2 = 0, flx2 = 180, cal2 = false, stall2 = false;
   let isPaused = false;
   let isCalibrating = false;
   let calibWait = false;
@@ -76,6 +83,11 @@
 
   $: safeAlphaPreview = computeExpAlpha(stallSafeDemand, maxStepAlpha, expCurveK);
   $: isSingleMotor = numMotors === 1;
+  $: boardConnected = isConnected || usbConnected;
+  $: steps1 = Math.max(2, flx1 - ext1 + 1);
+  $: steps2 = Math.max(2, flx2 - ext2 + 1);
+  $: fext1Volt = ((fext1 / 4095) * 3.3).toFixed(2);
+  $: fext2Volt = ((fext2 / 4095) * 3.3).toFixed(2);
   $: hasStall = isSingleMotor ? stall1 : (stall1 || stall2);
   $: calibActive = isCalibrating || calibWait;
   $: pct1 = Math.min(100, Math.round((p1 / Math.max(100, pmax1)) * 100));
@@ -164,23 +176,29 @@
     return !!(ws && ws.readyState === WebSocket.OPEN);
   }
 
+  function isBoardConnected() {
+    return isWsOpen() || usbConnected;
+  }
+
   function sendSimPacket(enable) {
     lastSimSendAt = Date.now();
-    const packet = {
+    const packet = JSON.stringify({
       cmd: 'set_sim',
       enable,
       p1: enable ? (Number(simP1) || 0) : 0,
       p2: enable ? (Number(simP2) || 0) : 0,
       b1: enable ? !!simBlock1 : false,
       b2: enable ? !!simBlock2 : false
-    };
+    });
     if (isWsOpen()) {
-      ws.send(JSON.stringify(packet));
+      ws.send(packet);
+    } else if (usbConnected) {
+      sendUsbPacket(packet);
     }
   }
 
   function scheduleSimSync() {
-    if (!isWsOpen()) return;
+    if (!isBoardConnected()) return;
     const now = Date.now();
     const elapsed = now - lastSimSendAt;
     if (elapsed >= 40 && !simTrailingTimer) {
@@ -190,7 +208,7 @@
     if (!simTrailingTimer) {
       simTrailingTimer = setTimeout(() => {
         simTrailingTimer = null;
-        if (isSimMode && isWsOpen()) {
+        if (isSimMode && isBoardConnected()) {
           sendSimPacket(true);
         }
       }, Math.max(10, 40 - elapsed));
@@ -198,8 +216,8 @@
   }
 
   // PC 오프라인 가상 시뮬레이션용 역코사인 각도 변환
-  function calcArccosAngle(p, ext, flx, pMax = 4095) {
-    const safeMax = Math.max(100, pMax || 4095);
+  function calcArccosAngle(p, ext, flx, pMax = 1500) {
+    const safeMax = Math.max(100, pMax || 1500);
     const u = Math.min(Math.max(p / safeMax, 0), 1);
     const acosIn = Math.min(Math.max(1.0 - 2.0 * u, -1), 1);
     const norm = Math.acos(acosIn) / Math.PI;
@@ -208,7 +226,7 @@
 
   function toggleSimMode(enabled) {
     isSimMode = enabled;
-    if (isWsOpen()) {
+    if (isBoardConnected()) {
       if (simTrailingTimer) {
         clearTimeout(simTrailingTimer);
         simTrailingTimer = null;
@@ -231,7 +249,7 @@
       toggleSimMode(true);
       return;
     }
-    if (isWsOpen()) {
+    if (isBoardConnected()) {
       scheduleSimSync();
     } else {
       runOfflineSimStep();
@@ -240,10 +258,14 @@
 
   function runOfflineSimStep() {
     p1 = Number(simP1) || 0;
+    fsrRaw1 = p1;
     des1 = calcArccosAngle(p1, ext1, flx1, pmax1);
     if (!simBlock1) {
       a1 = Math.round(a1 * 0.65 + des1 * 0.35);
     }
+    const simRatio1 = Math.min(1, Math.max(0, (a1 - ext1) / Math.max(1, flx1 - ext1)));
+    flexAdc1 = Math.round(fext1 + simRatio1 * (fflx1 - fext1));
+    flexOk1 = true;
     dem1 = des1 - a1;
     const span1 = Math.max(18, flx1 - ext1);
     const effDem1 = Math.max(-180, Math.min(180, Math.round((dem1 * 180.0) / span1)));
@@ -253,10 +275,14 @@
 
     if (!isSingleMotor) {
       p2 = Number(simP2) || 0;
+      fsrRaw2 = p2;
       des2 = calcArccosAngle(p2, ext2, flx2, pmax2);
       if (!simBlock2) {
         a2 = Math.round(a2 * 0.65 + des2 * 0.35);
       }
+      const simRatio2 = Math.min(1, Math.max(0, (a2 - ext2) / Math.max(1, flx2 - ext2)));
+      flexAdc2 = Math.round(fext2 + simRatio2 * (fflx2 - fext2));
+      flexOk2 = true;
       dem2 = des2 - a2;
       const span2 = Math.max(18, flx2 - ext2);
       const effDem2 = Math.max(-180, Math.min(180, Math.round((dem2 * 180.0) / span2)));
@@ -269,9 +295,254 @@
     }
   }
 
+  function handleIncomingPayload(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'log') {
+      addLog(data.level, data.msg);
+      return;
+    }
+    if (data.type === 'config') {
+      if (data.motors !== undefined)     numMotors = data.motors;
+      if (data.sim !== undefined)        isSimMode = !!data.sim;
+      if (data.ema_alpha !== undefined)  emaAlpha = Number(data.ema_alpha.toFixed(2));
+      if (data.max_step !== undefined)   maxStepAlpha = Number(data.max_step.toFixed(1));
+      if (data.exp_k !== undefined)      expCurveK = Number(data.exp_k.toFixed(2));
+      if (data.gamma !== undefined)      couplingGamma = Number(data.gamma.toFixed(2));
+      if (data.stall_safe !== undefined) stallSafeDemand = data.stall_safe;
+      if (data.stall_cut !== undefined)  stallCutoffDemand = data.stall_cut;
+      if (data.stall_ms !== undefined)   stallProtectSec = Number((data.stall_ms / 1000).toFixed(1));
+      if (data.ext1 !== undefined) ext1 = data.ext1;
+      if (data.flx1 !== undefined) flx1 = data.flx1;
+      if (data.cal1 !== undefined) cal1 = data.cal1;
+      if (data.pcal1 !== undefined) pcal1 = !!data.pcal1;
+      if (data.pmax1 !== undefined) pmax1 = data.pmax1;
+      if (data.zero1 !== undefined) zero1 = data.zero1;
+      if (data.fext1 !== undefined) fext1 = data.fext1;
+      if (data.fflx1 !== undefined) fflx1 = data.fflx1;
+      if (data.ext2 !== undefined) ext2 = data.ext2;
+      if (data.flx2 !== undefined) flx2 = data.flx2;
+      if (data.cal2 !== undefined) cal2 = data.cal2;
+      if (data.pcal2 !== undefined) pcal2 = !!data.pcal2;
+      if (data.pmax2 !== undefined) pmax2 = data.pmax2;
+      if (data.zero2 !== undefined) zero2 = data.zero2;
+      if (data.fext2 !== undefined) fext2 = data.fext2;
+      if (data.fflx2 !== undefined) fflx2 = data.fflx2;
+      return;
+    }
+
+    // 실시간 텔레메트리 수신 (가상 압력 HIL 연동 중에도 실제 서보/플렉스 상태 갱신)
+    if (data.motors !== undefined) numMotors = data.motors;
+    if (data.sim !== undefined && Date.now() - lastSimSendAt > 400) {
+      isSimMode = !!data.sim;
+    }
+    p1 = data.p ?? 0;
+    if (data.fsr_raw !== undefined) fsrRaw1 = data.fsr_raw;
+    if (data.flex_adc !== undefined) flexAdc1 = data.flex_adc;
+    if (data.flex_ok !== undefined) flexOk1 = !!data.flex_ok;
+    if (data.fext !== undefined) fext1 = data.fext;
+    if (data.fflx !== undefined) fflx1 = data.fflx;
+    if (data.pmax1 !== undefined) pmax1 = data.pmax1;
+    if (data.pcal1 !== undefined) pcal1 = !!data.pcal1;
+    if (data.zero1 !== undefined) zero1 = data.zero1;
+    des1 = data.des ?? 0;
+    a1 = data.a ?? 0;
+    dem1 = data.dem ?? 0;
+    step1 = data.step ?? 0;
+    target1 = data.target ?? 0;
+    if (data.ext !== undefined) ext1 = data.ext;
+    if (data.flx !== undefined) flx1 = data.flx;
+    if (data.cal !== undefined) cal1 = data.cal;
+    stall1 = !!data.stall;
+
+    p2 = data.p2 ?? 0;
+    if (data.fsr_raw2 !== undefined) fsrRaw2 = data.fsr_raw2;
+    if (data.flex_adc2 !== undefined) flexAdc2 = data.flex_adc2;
+    if (data.flex_ok2 !== undefined) flexOk2 = !!data.flex_ok2;
+    if (data.fext2 !== undefined) fext2 = data.fext2;
+    if (data.fflx2 !== undefined) fflx2 = data.fflx2;
+    if (data.pmax2 !== undefined) pmax2 = data.pmax2;
+    if (data.pcal2 !== undefined) pcal2 = !!data.pcal2;
+    if (data.zero2 !== undefined) zero2 = data.zero2;
+    des2 = data.des2 ?? 0;
+    a2 = data.a2 ?? 0;
+    dem2 = data.dem2 ?? 0;
+    step2 = data.step2 ?? 0;
+    pure2 = data.pure2 ?? 0;
+    target2 = data.target2 ?? 0;
+    if (data.ext2 !== undefined) ext2 = data.ext2;
+    if (data.flx2 !== undefined) flx2 = data.flx2;
+    if (data.cal2 !== undefined) cal2 = data.cal2;
+    stall2 = !!data.stall2;
+
+    isPaused = !!data.paused;
+    isCalibrating = !!data.calibrating;
+    calibWait = !!data.calib_wait;
+    calibMsg = data.calib_msg ?? '';
+  }
+
+  const usbEncoder = new TextEncoder();
+
+  async function sendUsbPacket(str) {
+    if (!usbWriter || !usbConnected) return;
+    try {
+      await usbWriter.write(usbEncoder.encode(str + '\n'));
+    } catch (e) {
+      addLog('err', 'USB 시리얼 전송 오류: ' + e.message);
+      disconnectUsbSerial(true);
+    }
+  }
+
+  async function readUsbLoop(port) {
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (port.readable && usbConnected && usbPort === port) {
+        usbReader = port.readable.getReader();
+        try {
+          while (true) {
+            const { value, done } = await usbReader.read();
+            if (done) break;
+            if (value) {
+              buffer += decoder.decode(value, { stream: true });
+              let nlIdx;
+              while ((nlIdx = buffer.indexOf('\n')) >= 0) {
+                const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
+                buffer = buffer.slice(nlIdx + 1);
+                if (line.startsWith('@JSON:')) {
+                  try {
+                    handleIncomingPayload(JSON.parse(line.slice(6)));
+                  } catch (e) {}
+                }
+              }
+            }
+          }
+        } finally {
+          try { usbReader.releaseLock(); } catch (e) {}
+          usbReader = null;
+        }
+      }
+    } catch (e) {
+      if (!usbDisconnecting && usbConnected) {
+        addLog('err', 'USB 시리얼 수신 연결이 끊어졌습니다: ' + e.message);
+      }
+    }
+    if (!usbDisconnecting && usbConnected && usbPort === port) {
+      await disconnectUsbSerial(true);
+    }
+  }
+
+  async function openUsbPort(port) {
+    if (!port) return;
+    if (usbConnected) {
+      await disconnectUsbSerial(true);
+    }
+    await port.open({ baudRate: 115200 });
+    try {
+      await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    } catch (e) {}
+
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (ws) {
+      try { ws.close(); } catch (e) {}
+    }
+
+    usbPort = port;
+    usbConnected = true;
+    isSimMode = false;
+    usbWriter = port.writable ? port.writable.getWriter() : null;
+    addLog('info', 'ESP32 USB 유선 시리얼(115200bps)에 연결되었습니다.');
+
+    readUsbLoop(port);
+    if (usbKeepAliveTimer) clearInterval(usbKeepAliveTimer);
+    usbKeepAliveTimer = setInterval(() => {
+      if (usbConnected) sendUsbPacket(JSON.stringify({ cmd: 'ping' }));
+    }, 2000);
+
+    setTimeout(() => {
+      if (usbConnected && usbPort === port) sendUsbPacket(JSON.stringify({ cmd: 'get_config' }));
+    }, 120);
+    setTimeout(() => {
+      if (usbConnected && usbPort === port) sendUsbPacket(JSON.stringify({ cmd: 'get_config' }));
+    }, 1800);
+  }
+
+  async function connectUsbSerial() {
+    if (!('serial' in navigator)) {
+      const msg = '현재 주소에서는 Web Serial API를 사용할 수 없습니다. 프로젝트 폴더의 open_dashboard.bat를 실행해 Chrome 또는 Edge(http://localhost:8080)에서 열어주세요.';
+      addLog('err', msg);
+      alert(msg);
+      return;
+    }
+    try {
+      const port = await navigator.serial.requestPort();
+      await openUsbPort(port);
+    } catch (e) {
+      if (e && e.name === 'NotFoundError') return;
+      addLog('err', 'USB 포트 열기 실패 (VS Code 시리얼 모니터 등 다른 프로그램이 포트를 사용 중인지 확인하세요): ' + e.message);
+    }
+  }
+
+  async function disconnectUsbSerial(silent = false) {
+    if (usbDisconnecting) return;
+    usbDisconnecting = true;
+    try {
+      if (usbKeepAliveTimer) {
+        clearInterval(usbKeepAliveTimer);
+        usbKeepAliveTimer = null;
+      }
+      if (simTrailingTimer) {
+        clearTimeout(simTrailingTimer);
+        simTrailingTimer = null;
+      }
+      if (usbConnected && usbWriter) {
+        try {
+          await usbWriter.write(usbEncoder.encode('{"cmd":"disconnect_usb"}\n'));
+        } catch (e) {}
+      }
+      usbConnected = false;
+      isSimMode = false;
+      if (usbReader) {
+        try { await usbReader.cancel(); } catch (e) {}
+        try { usbReader.releaseLock(); } catch (e) {}
+        usbReader = null;
+      }
+      if (usbWriter) {
+        try { usbWriter.releaseLock(); } catch (e) {}
+        usbWriter = null;
+      }
+      if (usbPort) {
+        try { await usbPort.close(); } catch (e) {}
+        usbPort = null;
+      }
+      if (!silent) {
+        addLog('warn', 'USB 유선 시리얼 연결을 해제했습니다.');
+      }
+    } finally {
+      usbDisconnecting = false;
+    }
+  }
+
+  function toggleUsbSerial() {
+    if (usbConnected) {
+      disconnectUsbSerial(false);
+    } else {
+      connectUsbSerial();
+    }
+  }
+
+  function isLocalDashboardOrigin() {
+    const h = window.location.hostname;
+    return (window.location.protocol === 'file:' || !h || h === 'localhost' || h === '127.0.0.1');
+  }
+
   function connectWs() {
-    if (window.location.protocol === 'file:' || window.location.hostname === '') {
+    if (usbConnected) return;
+    if (isLocalDashboardOrigin()) {
       toggleSimMode(true);
+      addLog('info', 'Wi-Fi 없이 로컬 대시보드로 실행 중입니다. 상단 [🔌 USB 유선 연결] 버튼을 눌러 보드에 직접 연결하세요.');
       return;
     }
 
@@ -295,90 +566,26 @@
       if (wasConnected) {
         isSimMode = false;
       }
+      if (usbConnected) return;
       if (wasConnected || !isSimMode) {
         addLog('err', '웹소켓 연결이 끊어졌습니다. 1.5초 후 재연결을 시도합니다...');
       }
-      setTimeout(connectWs, 1500);
+      wsReconnectTimer = setTimeout(connectWs, 1500);
     };
 
     ws.onmessage = (evt) => {
       try {
-        const data = JSON.parse(evt.data);
-        if (data.type === 'log') {
-          addLog(data.level, data.msg);
-          return;
-        }
-        if (data.type === 'config') {
-          if (data.motors !== undefined)     numMotors = data.motors;
-          if (data.sim !== undefined)        isSimMode = !!data.sim;
-          if (data.ema_alpha !== undefined)  emaAlpha = Number(data.ema_alpha.toFixed(2));
-          if (data.max_step !== undefined)   maxStepAlpha = Number(data.max_step.toFixed(1));
-          if (data.exp_k !== undefined)      expCurveK = Number(data.exp_k.toFixed(2));
-          if (data.gamma !== undefined)      couplingGamma = Number(data.gamma.toFixed(2));
-          if (data.stall_safe !== undefined) stallSafeDemand = data.stall_safe;
-          if (data.stall_cut !== undefined)  stallCutoffDemand = data.stall_cut;
-          if (data.stall_ms !== undefined)   stallProtectSec = Number((data.stall_ms / 1000).toFixed(1));
-          if (data.ext1 !== undefined) ext1 = data.ext1;
-          if (data.flx1 !== undefined) flx1 = data.flx1;
-          if (data.cal1 !== undefined) cal1 = data.cal1;
-          if (data.pcal1 !== undefined) pcal1 = !!data.pcal1;
-          if (data.pmax1 !== undefined) pmax1 = data.pmax1;
-          if (data.zero1 !== undefined) zero1 = data.zero1;
-          if (data.ext2 !== undefined) ext2 = data.ext2;
-          if (data.flx2 !== undefined) flx2 = data.flx2;
-          if (data.cal2 !== undefined) cal2 = data.cal2;
-          if (data.pcal2 !== undefined) pcal2 = !!data.pcal2;
-          if (data.pmax2 !== undefined) pmax2 = data.pmax2;
-          if (data.zero2 !== undefined) zero2 = data.zero2;
-          return;
-        }
-
-        // 실시간 텔레메트리 수신 (가상 압력 HIL 연동 중에도 실제 서보/플렉스 상태 갱신)
-        if (data.motors !== undefined) numMotors = data.motors;
-        if (data.sim !== undefined && Date.now() - lastSimSendAt > 400) {
-          isSimMode = !!data.sim;
-        }
-        p1 = data.p ?? 0;
-        if (data.pmax1 !== undefined) pmax1 = data.pmax1;
-        if (data.pcal1 !== undefined) pcal1 = !!data.pcal1;
-        if (data.zero1 !== undefined) zero1 = data.zero1;
-        des1 = data.des ?? 0;
-        a1 = data.a ?? 0;
-        dem1 = data.dem ?? 0;
-        step1 = data.step ?? 0;
-        target1 = data.target ?? 0;
-        if (data.ext !== undefined) ext1 = data.ext;
-        if (data.flx !== undefined) flx1 = data.flx;
-        if (data.cal !== undefined) cal1 = data.cal;
-        stall1 = !!data.stall;
-
-        p2 = data.p2 ?? 0;
-        if (data.pmax2 !== undefined) pmax2 = data.pmax2;
-        if (data.pcal2 !== undefined) pcal2 = !!data.pcal2;
-        if (data.zero2 !== undefined) zero2 = data.zero2;
-        des2 = data.des2 ?? 0;
-        a2 = data.a2 ?? 0;
-        dem2 = data.dem2 ?? 0;
-        step2 = data.step2 ?? 0;
-        pure2 = data.pure2 ?? 0;
-        target2 = data.target2 ?? 0;
-        if (data.ext2 !== undefined) ext2 = data.ext2;
-        if (data.flx2 !== undefined) flx2 = data.flx2;
-        if (data.cal2 !== undefined) cal2 = data.cal2;
-        stall2 = !!data.stall2;
-
-        isPaused = !!data.paused;
-        isCalibrating = !!data.calibrating;
-        calibWait = !!data.calib_wait;
-        calibMsg = data.calib_msg ?? '';
+        handleIncomingPayload(JSON.parse(evt.data));
       } catch (e) {}
     };
   }
 
   function sendCmd(cmd, payload = {}) {
     const packet = JSON.stringify({ cmd, ...payload });
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (isWsOpen()) {
       ws.send(packet);
+    } else if (usbConnected) {
+      sendUsbPacket(packet);
     } else {
       addLog('warn', `[시뮬레이션 명령 실행] ${packet}`);
       if (cmd === 'toggle_pause') {
@@ -393,24 +600,26 @@
         addLog('warn', '[LUT] 시뮬레이션: 기존 한계각을 유지한 채 arccos 기본 LUT로 복원됨');
       } else if (cmd === 'zero_fsr') {
         addLog('calib', '[FSR] 시뮬레이션: 유선 직결 FSR 무부하 영점 재보정 명령 확인됨');
+      } else if (cmd === 'zero_flex') {
+        addLog('calib', '[FLEX] 시뮬레이션: 플렉스 센서 기본상태(0°) 전압/ADC 기준점 저장 명령 확인됨');
       } else if (cmd === 'start_calib') {
         addLog('calib', '[CALIB] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕 + 5초 압력곡선 1:1 매칭 전체 재캘리브레이션 명령 확인됨');
       } else if (cmd === 'calib_flex') {
         addLog('calib', '[CALIB FLEX] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕 모터 한계각 단독 재보정 명령 확인됨');
       } else if (cmd === 'calib_fsr') {
-        addLog('calib', '[CALIB FSR] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 5초 연속 램프 측정을 통해 33점 압력 곡선을 생성하는 명령 확인됨');
+        addLog('calib', '[CALIB FSR] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 5초 연속 램프 측정을 통해 서보 LUT와 동일 크기의 압력 곡선을 생성하는 명령 확인됨');
       } else if (cmd === 'set_fsr_max') {
         const ch = payload.ch || 1;
-        const clamped = Math.min(4095, Math.max(100, parseInt(payload.val) || 4095));
+        const clamped = Math.min(4095, Math.max(100, parseInt(payload.val) || 1500));
         if (ch === 1) pmax1 = clamped;
         else pmax2 = clamped;
-        if (isSimMode && !isWsOpen()) runOfflineSimStep();
+        if (isSimMode && !isBoardConnected()) runOfflineSimStep();
       }
     }
   }
 
   function handlePmaxChange(ch, val) {
-    const clamped = Math.min(4095, Math.max(100, parseInt(val) || 4095));
+    const clamped = Math.min(4095, Math.max(100, parseInt(val) || 1500));
     if (ch === 1) pmax1 = clamped;
     else pmax2 = clamped;
     sendCmd('set_fsr_max', { ch, val: clamped });
@@ -433,7 +642,7 @@
   }
 
   function triggerFsrCalibration() {
-    addLog('calib', '사용자 FSR 33점 압력 곡선 보정(BOOT 확인 -> 3초 카운트다운 -> 영점 -> 5초 연속 램프) 요청을 전송했습니다.');
+    addLog('calib', '사용자 FSR 압력 곡선 보정(BOOT 확인 -> 3초 카운트다운 -> 영점 -> 5초 연속 램프) 요청을 전송했습니다.');
     sendCmd('calib_fsr');
   }
 
@@ -467,6 +676,20 @@
   onMount(() => {
     addLog('info', '여섯 번째 손가락 통합 대시보드가 시작되었습니다.');
     connectWs();
+    if ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') && 'serial' in navigator) {
+      navigator.serial.getPorts().then((ports) => {
+        if (ports.length === 1 && !usbConnected) {
+          openUsbPort(ports[0]).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    if ('serial' in navigator) {
+      navigator.serial.addEventListener('disconnect', (evt) => {
+        if (usbPort && evt.target === usbPort) {
+          disconnectUsbSerial(false);
+        }
+      });
+    }
   });
 </script>
 
@@ -479,9 +702,12 @@
     </div>
     <div class="header-right">
       <div class="status-badge">
-        <div class="status-dot" class:online={isConnected} class:sim={isSimMode && !isConnected}></div>
-        <span>{isConnected ? 'ESP32 실시간 연결됨' : (isSimMode ? 'PC 시뮬레이션 모드' : '연결 대기중')}</span>
+        <div class="status-dot" class:online={boardConnected} class:sim={isSimMode && !boardConnected}></div>
+        <span>{usbConnected ? 'ESP32 USB 유선 연결됨' : (isConnected ? 'ESP32 Wi-Fi 연결됨' : (isSimMode ? 'PC 시뮬레이션 모드' : '연결 대기중'))}</span>
       </div>
+      <button class="btn" class:btn-primary={!usbConnected} class:btn-danger={usbConnected} on:click={toggleUsbSerial}>
+        {usbConnected ? '🔌 USB 연결 해제' : '🔌 USB 유선 연결'}
+      </button>
       <button class="btn btn-accent" disabled={calibActive} on:click={triggerCalibration}>
         {calibWait ? '🔘 BOOT 대기중' : (isCalibrating ? '🔄 보정 진행중...' : '🔄 재캘리브레이션')}
       </button>
@@ -495,10 +721,12 @@
   <section class="quick-grid">
     <div class="pill">
       <span>발 FSR 입력 상태</span>
-      {#if isSimMode && isConnected}
+      {#if isSimMode && boardConnected}
         <strong class="warn">🎛️ 웹 가상압력 구동중</strong>
       {:else if isSimMode}
         <strong class="warn">💻 PC 오프라인 시뮬</strong>
+      {:else if usbConnected}
+        <strong class="ok">🔌 유선 직결 (USB)</strong>
       {:else}
         <strong class="ok">🔌 유선 직결 (50Hz)</strong>
       {/if}
@@ -582,18 +810,22 @@
       <section class="card">
         <div class="card-head">
           <h2>1번 모터 (바깥쪽 1·2번 마디)</h2>
-          <span class="tag">{cal1 ? '✅ 플렉스 보정' : '📐 arccos'} | {pcal1 ? '✅ 33점 압력곡선' : '📏 선형 스케일'}</span>
+          <span class="tag">{cal1 ? '✅ 플렉스 보정' : '📐 arccos'} | {pcal1 ? `✅ ${steps1}단계 압력곡선` : '📏 선형 스케일'}</span>
         </div>
         <div class="metric-grid">
           <div class="metric-box">
             <div class="label">압력 목표 각도 (Desired)</div>
             <div class="val">{des1}°</div>
             <div class="sub">FSR 1: {p1} / {pmax1} ({pct1}%)</div>
+            <div class="sub adc-sub">ADC: {fsrRaw1} (영점 {zero1})</div>
           </div>
           <div class="metric-box">
             <div class="label">플렉스 현재 각도 (Current)</div>
             <div class="val green">{a1}°</div>
             <div class="sub">요구치(Demand): {dem1 > 0 ? `+${dem1}` : dem1}°</div>
+            <div class="sub adc-sub" class:adc-err={boardConnected && !flexOk1} title="기준 ADC: {fext1}(신전) → {fflx1}(굴곡)">
+              Flex ADC: {flexAdc1} (기본 {fext1} · {fext1Volt}V){(boardConnected && !flexOk1) ? ' (범위밖)' : ''}
+            </div>
           </div>
           <div class="metric-box highlight-span">
             <div>
@@ -624,7 +856,7 @@
       <section class="card" class:dimmed={isSingleMotor}>
         <div class="card-head">
           <h2>2번 모터 (손날 쪽 3번 마디)</h2>
-          <span class="tag">{cal2 ? '✅ 플렉스 보정' : '📐 arccos'} | {pcal2 ? '✅ 33점 압력곡선' : '📏 선형 스케일'}</span>
+          <span class="tag">{cal2 ? '✅ 플렉스 보정' : '📐 arccos'} | {pcal2 ? `✅ ${steps2}단계 압력곡선` : '📏 선형 스케일'}</span>
         </div>
         {#if isSingleMotor}
           <div class="single-notice">
@@ -636,11 +868,15 @@
             <div class="label">압력 목표 각도 (Desired)</div>
             <div class="val">{des2}°</div>
             <div class="sub">FSR 2: {p2} / {pmax2} ({pct2}%)</div>
+            <div class="sub adc-sub">ADC: {fsrRaw2} (영점 {zero2})</div>
           </div>
           <div class="metric-box">
             <div class="label">플렉스 현재 각도 (Current)</div>
             <div class="val green">{a2}°</div>
             <div class="sub">요구치(Demand): {dem2 > 0 ? `+${dem2}` : dem2}°</div>
+            <div class="sub adc-sub" class:adc-err={boardConnected && !flexOk2} title="기준 ADC: {fext2}(신전) → {fflx2}(굴곡)">
+              Flex ADC: {flexAdc2} (기본 {fext2} · {fext2Volt}V){(boardConnected && !flexOk2) ? ' (범위밖)' : ''}
+            </div>
           </div>
           <div class="metric-box highlight-span">
             <div>
@@ -721,7 +957,7 @@
           낮을수록 노이즈 억제력이 커져 부드러워지고, 높을수록 발 압력 변화에 즉각 반응합니다. (팔 ESP32 내부에서 즉시 적용됨)
         </p>
         <div class="slider-row">
-          <input type="range" min="0.05" max="0.95" step="0.05" bind:value={emaAlpha} on:input={() => { if (isSimMode && !isWsOpen()) runOfflineSimStep(); }} on:change={() => sendCmd('set_alpha', { val: emaAlpha })} />
+          <input type="range" min="0.05" max="0.95" step="0.05" bind:value={emaAlpha} on:input={() => { if (isSimMode && !boardConnected) runOfflineSimStep(); }} on:change={() => sendCmd('set_alpha', { val: emaAlpha })} />
           <input type="number" min="0.05" max="0.95" step="0.05" bind:value={emaAlpha} on:change={() => sendCmd('set_alpha', { val: emaAlpha })} />
         </div>
       </div>
@@ -733,7 +969,7 @@
         </div>
         <p class="param-desc">정규화 요구치가 최대(180°)일 때 1주기(20ms)당 허용할 서보의 최대 목표 변화량(최대 출력 토크 상한)입니다.</p>
         <div class="slider-row">
-          <input type="range" min="5" max="70" step="1" bind:value={maxStepAlpha} on:input={() => { if (isSimMode && !isWsOpen()) runOfflineSimStep(); }} on:change={() => sendCmd('set_max_step', { val: maxStepAlpha })} />
+          <input type="range" min="5" max="70" step="1" bind:value={maxStepAlpha} on:input={() => { if (isSimMode && !boardConnected) runOfflineSimStep(); }} on:change={() => sendCmd('set_max_step', { val: maxStepAlpha })} />
           <input type="number" min="5" max="70" step="1" bind:value={maxStepAlpha} on:change={() => sendCmd('set_max_step', { val: maxStepAlpha })} />
         </div>
       </div>
@@ -745,7 +981,7 @@
         </div>
         <p class="param-desc">작을수록(0.1) 1차 직선(선형 비례)에 가까워지고, 클수록(5.0) 미세 구간은 정밀하고 고압 구간에서 폭발적인 곡선이 됩니다.</p>
         <div class="slider-row">
-          <input type="range" min="0.1" max="6.0" step="0.1" bind:value={expCurveK} on:input={() => { if (isSimMode && !isWsOpen()) runOfflineSimStep(); }} on:change={() => sendCmd('set_exp_k', { val: expCurveK })} />
+          <input type="range" min="0.1" max="6.0" step="0.1" bind:value={expCurveK} on:input={() => { if (isSimMode && !boardConnected) runOfflineSimStep(); }} on:change={() => sendCmd('set_exp_k', { val: expCurveK })} />
           <input type="number" min="0.1" max="6.0" step="0.1" bind:value={expCurveK} on:change={() => sendCmd('set_exp_k', { val: expCurveK })} />
         </div>
       </div>
@@ -760,7 +996,7 @@
           <p class="single-inline-warn">ℹ️ 단일 모터 롤백 모드(NUM_MOTORS = 1)에서는 전향 교차 결합 보상이 적용되지 않습니다.</p>
         {/if}
         <div class="slider-row">
-          <input type="range" min="0.00" max="0.60" step="0.02" bind:value={couplingGamma} on:input={() => { if (isSimMode && !isWsOpen()) runOfflineSimStep(); }} on:change={() => sendCmd('set_gamma', { val: couplingGamma })} />
+          <input type="range" min="0.00" max="0.60" step="0.02" bind:value={couplingGamma} on:input={() => { if (isSimMode && !boardConnected) runOfflineSimStep(); }} on:change={() => sendCmd('set_gamma', { val: couplingGamma })} />
           <input type="number" min="0.00" max="0.60" step="0.02" bind:value={couplingGamma} on:change={() => sendCmd('set_gamma', { val: couplingGamma })} />
         </div>
       </div>
@@ -794,7 +1030,7 @@
       <div class="control-group">
         <div class="control-header">
           <span>6. 사용자 FSR 최대 압력 기준값 (fsr_max_pressure)</span>
-          <strong class="param-badge">{isSingleMotor ? `FSR1: ${pmax1} (${pcal1 ? '33점곡선' : '선형'})` : `FSR1: ${pmax1} (${pcal1 ? '33점곡선' : '선형'}) / FSR2: ${pmax2} (${pcal2 ? '33점곡선' : '선형'})`}</strong>
+          <strong class="param-badge">{isSingleMotor ? `FSR1: ${pmax1} (${pcal1 ? '보정곡선' : '선형'})` : `FSR1: ${pmax1} (${pcal1 ? '보정곡선' : '선형'}) / FSR2: ${pmax2} (${pcal2 ? '보정곡선' : '선형'})`}</strong>
         </div>
         <p class="param-desc">사용자가 평상시 최대로 밟을 때 나오는 압력값을 100% 풀스케일(최대 굴곡 각도)로 설정해, 낮은 압력에서도 LUT 전체 가동범위를 온전히 쓰도록 조정합니다.</p>
         <div class="stall-rows">
@@ -832,7 +1068,10 @@
         <button class="btn" disabled={calibActive} on:click={() => sendCmd('zero_fsr')}>
           ⚖️ FSR 무부하 영점만 재보정
         </button>
-        <button class="btn btn-warn" disabled={calibActive} on:click={() => sendCmd('reset_lut')}>
+        <button class="btn" disabled={calibActive} on:click={() => sendCmd('zero_flex')}>
+          📏 플렉스 기본상태(0°) 기준점 저장
+        </button>
+        <button class="btn btn-warn btn-full" disabled={calibActive} on:click={() => sendCmd('reset_lut')}>
           📐 arccos 기본 LUT로 초기화
         </button>
         <button class="btn btn-primary btn-full" on:click={() => sendCmd('save_nvs')}>
@@ -864,7 +1103,7 @@
         {/each}
       </div>
       <div class="cmd-row">
-        <input class="cmd-input" bind:value={manualCmd} placeholder='수동 명령 입력 (예: {"cmd":"get_config"} 또는 start_calib, calib_flex, calib_fsr, zero_fsr, save_nvs, toggle_pause)' on:keydown={(e) => e.key === 'Enter' && sendManualCommand()} />
+        <input class="cmd-input" bind:value={manualCmd} placeholder='수동 명령 입력 (예: {"cmd":"get_config"} 또는 start_calib, calib_flex, calib_fsr, zero_fsr, zero_flex, save_nvs, toggle_pause)' on:keydown={(e) => e.key === 'Enter' && sendManualCommand()} />
         <button class="btn btn-primary" on:click={sendManualCommand}>전송</button>
       </div>
     </section>
@@ -925,6 +1164,8 @@
   .val.warn { color: #f59e0b; }
   .val.purple { color: #a855f7; }
   .sub { font-size: 0.7rem; color: #94a3b8; }
+  .sub.adc-sub { font-family: "Consolas", "Monaco", monospace; font-size: 0.68rem; color: #38bdf8; opacity: 0.9; margin-top: 3px; }
+  .sub.adc-sub.adc-err { color: #ef4444; font-weight: 700; opacity: 1; }
 
   .range-info { display: flex; justify-content: space-between; font-size: 0.74rem; color: #94a3b8; margin-bottom: 4px; }
   .bar-bg { width: 100%; height: 10px; background: #0f172a; border-radius: 5px; overflow: hidden; position: relative; border: 1px solid rgba(255, 255, 255, 0.06); }

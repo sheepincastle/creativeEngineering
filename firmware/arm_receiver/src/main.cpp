@@ -25,8 +25,8 @@
 // 핀 정의 (Wi-Fi SoftAP 공존 시 충돌 없는 ADC1 전용 핀만 사용)
 #define SERVO_PIN_1 18   // 1번 서보모터 신호 핀 (바깥쪽 1, 2번 마디 구동)
 #define SERVO_PIN_2 19   // 2번 서보모터 신호 핀 (손날 쪽 3번 마디 구동)
-#define FLEX_PIN_1 35    // 1번 플렉스 센서 핀 (1, 2번 마디 각도 측정, ADC1_CH7, 3kΩ 풀다운)
-#define FLEX_PIN_2 34    // 2번 플렉스 센서 핀 (3번 마디 각도 측정, ADC1_CH6, 3kΩ 풀다운)
+#define FLEX_PIN_1 35    // 1번 플렉스 센서 핀 (1, 2번 마디 각도 측정, ADC1_CH7, 20kΩ 풀다운)
+#define FLEX_PIN_2 34    // 2번 플렉스 센서 핀 (3번 마디 각도 측정, ADC1_CH6, 20kΩ 풀다운)
 #define FSR_PIN_1 32     // 1번 FSR 센서 핀 (바깥쪽 1, 2번 마디 제어용, ADC1_CH4, 1kΩ 풀다운)
 #define FSR_PIN_2 33     // 2번 FSR 센서 핀 (손날 쪽 3번 마디 제어용, ADC1_CH5, 1kΩ 풀다운)
 #define PAUSE_BTN_PIN 0  // 일시정지/잠금 토글용 내장 BOOT 버튼 (GPIO 0, Active LOW)
@@ -51,10 +51,12 @@ const char *NVS_PREFIX[NUM_MOTORS] = {"m1_"};
 // 제어 주기 및 안전 타이머 기본 상수
 #define CONTROL_INTERVAL_MS 20        // 서보 제어 루프 주기 (20ms, 50Hz)
 #define FSR_ZERO_SAMPLE_COUNT 50      // 무부하 영점 샘플링 횟수 (0.5초)
+#define FLEX_ZERO_SAMPLE_COUNT 50     // 플렉스 기본상태 기준점 샘플링 횟수 (0.5초)
 #define FSR_ADC_AVG_SAMPLES 8         // Wi-Fi SoftAP 공존 시 ADC 노이즈 억제용 평균 횟수
 #define FSR_RAMP_CALIB_MS 5000        // 사용자 5초 연속 램프 압력 곡선 실측 시간 (5초)
-#define FSR_RAMP_INTERVAL_MS 20       // 램프 샘플링 주기 (20ms, 50Hz)
-#define FSR_RAMP_MAX_SAMPLES 260      // 5초(250개) + 여유분 버퍼 크기
+#define FSR_RAMP_INTERVAL_MS 10       // 램프 샘플링 주기 (10ms, 100Hz -> 500샘플)
+#define FSR_RAMP_MAX_SAMPLES 520      // 5초(500개) + 여유분 버퍼 크기
+#define USB_CLIENT_TIMEOUT_MS 6000    // USB 웹 시리얼 연결 유지 타임아웃 (6초)
 #define CALIB_COUNTDOWN_SEC 3         // BOOT 버튼 확인 후 각 캘리브레이션 단계 시작 전 카운트다운 (초)
 #define DEFAULT_STALL_PROTECT_MS 5000 // 각도 변화 요구치 과부하 지속 허용 기본 시간 (5초)
 #define DEFAULT_STALL_CUTOFF 150      // 과부하 감지 커트라인 기본 요구치 (150도 초과)
@@ -96,6 +98,9 @@ DeviceConfig config = {
 volatile uint16_t currentPressure[NUM_MOTORS] = {0};
 float filteredPressure[NUM_MOTORS] = {0.0f};
 uint16_t fsrZeroOffset[NUM_MOTORS] = {0};
+uint16_t rawFsrAdc[NUM_MOTORS] = {0};       // 영점 차감 전 실시간 FSR 원시 ADC (0~4095)
+uint16_t rawFlexAdc[NUM_MOTORS] = {0};      // 실시간 플렉스 센서 원시 ADC (0~4095)
+bool flexSensorValid[NUM_MOTORS] = {false}; // 플렉스 센서 유효 연결 여부 (50 <= ADC <= 4000)
 
 uint8_t desiredAngle[NUM_MOTORS] = {0};     // 1. 압력 센서에 따른 목표 각도 (LUT 변환값)
 uint8_t currentAngle[NUM_MOTORS] = {0};     // 2. 플렉스 센서에 따른 현재 실제 마디 각도
@@ -113,12 +118,18 @@ volatile bool calibRequested = false;
 volatile bool flexCalibRequested = false;
 volatile bool fsrCalibRequested = false;
 volatile bool fsrZeroRequested = false;
+volatile bool flexZeroRequested = false;
 volatile bool pauseToggleRequested = false;
 volatile bool resetLutRequested = false;
 volatile bool saveNvsRequested = false;
 volatile bool webSimEnabled = false;
 volatile uint16_t webSimPressure[NUM_MOTORS] = {0};
 volatile bool webSimBlock[NUM_MOTORS] = {false};
+bool usbSerialClientActive = false;
+unsigned long lastUsbClientSeenMs = 0;
+char serialRxBuf[384] = "";
+size_t serialRxLen = 0;
+bool serialRxOverflow = false;
 bool lastBtnState = HIGH;
 unsigned long lastBtnPressTime = 0;
 
@@ -130,12 +141,26 @@ int8_t prevDemandSign[NUM_MOTORS] = {0};
 unsigned long lastControlTime = 0;
 
 // 전방 선언
+void broadcastConfig();
 void broadcastTelemetry();
 void saveSettings();
 void checkPauseButton();
+void pollUsbSerialCommands();
 
 /**
- * @brief 시리얼 모니터 및 웹 대시보드 터미널로 시스템 로그 동시 전송
+ * @brief USB 웹 시리얼 브리지(@JSON: 프레임)로 JSON 문자열 송신
+ */
+void sendUsbJson(const String &jsonStr) {
+  String packet;
+  packet.reserve(jsonStr.length() + 8);
+  packet = "@JSON:";
+  packet += jsonStr;
+  packet += '\n';
+  Serial.print(packet);
+}
+
+/**
+ * @brief 시리얼 모니터 및 웹 대시보드 터미널(Wi-Fi/USB)로 시스템 로그 동시 전송
  */
 void sendSysLog(const char *level, const char *fmt, ...) {
   char msgBuf[224];
@@ -146,14 +171,19 @@ void sendSysLog(const char *level, const char *fmt, ...) {
 
   Serial.println(msgBuf);
 
-  if (ws.count() > 0) {
+  if (ws.count() > 0 || usbSerialClientActive) {
     StaticJsonDocument<320> doc;
     doc["type"] = "log";
     doc["level"] = level;
     doc["msg"] = msgBuf;
     String out;
     serializeJson(doc, out);
-    ws.textAll(out);
+    if (ws.count() > 0) {
+      ws.textAll(out);
+    }
+    if (usbSerialClientActive) {
+      sendUsbJson(out);
+    }
   }
 }
 
@@ -181,6 +211,7 @@ void calibrateFsrZeroOffset() {
   }
   for (int ch = 0; ch < NUM_MOTORS; ch++) {
     fsrZeroOffset[ch] = (uint16_t)(sum[ch] / FSR_ZERO_SAMPLE_COUNT);
+    rawFsrAdc[ch] = fsrZeroOffset[ch];
     filteredPressure[ch] = 0.0f;
     currentPressure[ch] = 0;
     sendSysLog("calib", "[FSR #%d (GPIO %u)] 무부하 영점 보정 완료: Offset = %u",
@@ -194,8 +225,9 @@ void calibrateFsrZeroOffset() {
 void updateLocalFsrPressure() {
   float currentAlpha = config.ema_alpha;
   for (int ch = 0; ch < NUM_MOTORS; ch++) {
-    int rawAdc = (int)readFsrAdc(ch);
-    int zeroAdjusted = rawAdc - (int)fsrZeroOffset[ch];
+    uint16_t rawVal = readFsrAdc(ch);
+    rawFsrAdc[ch] = rawVal;
+    int zeroAdjusted = (int)rawVal - (int)fsrZeroOffset[ch];
     if (zeroAdjusted < 0)
       zeroAdjusted = 0;
 
@@ -207,13 +239,58 @@ void updateLocalFsrPressure() {
 }
 
 /**
+ * @brief 플렉스 센서 원시 ADC 및 유효 범위 상태 갱신
+ */
+void updateFlexRawReadings() {
+  for (int ch = 0; ch < NUM_MOTORS; ch++) {
+    uint16_t adc = calibrator[ch].readFlexAdc();
+    rawFlexAdc[ch] = adc;
+    flexSensorValid[ch] = calibrator[ch].isFlexSensorValid(adc);
+  }
+}
+
+/**
+ * @brief 플렉스 센서 기본상태(0° 신전 무부하) 전압/ADC 기준점 측정 및 선택적 NVS 저장
+ */
+void calibrateFlexZeroOffset(bool saveToFlash = false) {
+  uint32_t sum[NUM_MOTORS] = {0};
+  for (int i = 0; i < FLEX_ZERO_SAMPLE_COUNT; i++) {
+    for (int ch = 0; ch < NUM_MOTORS; ch++) {
+      sum[ch] += calibrator[ch].readFlexAdc();
+    }
+    delay(10);
+  }
+  for (int ch = 0; ch < NUM_MOTORS; ch++) {
+    uint16_t avgAdc = (uint16_t)(sum[ch] / FLEX_ZERO_SAMPLE_COUNT);
+    rawFlexAdc[ch] = avgAdc;
+    bool ok = calibrator[ch].updateFlexBaseline(avgAdc);
+    flexSensorValid[ch] = calibrator[ch].isFlexSensorValid(avgAdc);
+    if (ok) {
+      if (saveToFlash) {
+        calibrator[ch].saveToNvs(prefs);
+      }
+      sendSysLog("calib",
+                 "[FLEX #%d (GPIO %u)] 기본상태 기준점 %s 완료: ADC = %u (%.2fV, 굴곡끝=%u)",
+                 ch + 1, FLEX_PINS[ch], saveToFlash ? "측정·저장" : "측정",
+                 avgAdc, LutCalibrator::adcToVoltage(avgAdc),
+                 calibrator[ch].flexAdcFlex);
+    } else {
+      sendSysLog("warn",
+                 "[FLEX #%d (GPIO %u)] 기본상태 측정값(%u)이 유효 범위를 벗어나 기존 기준점(%u, %.2fV)을 유지합니다.",
+                 ch + 1, FLEX_PINS[ch], avgAdc, calibrator[ch].flexAdcExtend,
+                 LutCalibrator::adcToVoltage(calibrator[ch].flexAdcExtend));
+    }
+  }
+}
+
+/**
  * @brief 웹 클라이언트에 현재 설정된 파라미터 전체 전송
  */
 void broadcastConfig() {
-  if (ws.count() == 0)
+  if (ws.count() == 0 && !usbSerialClientActive)
     return;
 
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<1280> doc;
   doc["type"] = "config";
   doc["motors"] = NUM_MOTORS;
   doc["sim"] = (bool)webSimEnabled;
@@ -230,6 +307,8 @@ void broadcastConfig() {
   doc["pcal1"] = calibrator[MOTOR_OUTER_IDX].isPressureCalibrated;
   doc["pmax1"] = calibrator[MOTOR_OUTER_IDX].pressureMax;
   doc["zero1"] = fsrZeroOffset[MOTOR_OUTER_IDX];
+  doc["fext1"] = calibrator[MOTOR_OUTER_IDX].flexAdcExtend;
+  doc["fflx1"] = calibrator[MOTOR_OUTER_IDX].flexAdcFlex;
 #if NUM_MOTORS >= 2
   doc["ext2"] = calibrator[MOTOR_BASE_IDX].extendLimitAngle;
   doc["flx2"] = calibrator[MOTOR_BASE_IDX].flexLimitAngle;
@@ -237,11 +316,18 @@ void broadcastConfig() {
   doc["pcal2"] = calibrator[MOTOR_BASE_IDX].isPressureCalibrated;
   doc["pmax2"] = calibrator[MOTOR_BASE_IDX].pressureMax;
   doc["zero2"] = fsrZeroOffset[MOTOR_BASE_IDX];
+  doc["fext2"] = calibrator[MOTOR_BASE_IDX].flexAdcExtend;
+  doc["fflx2"] = calibrator[MOTOR_BASE_IDX].flexAdcFlex;
 #endif
 
   String out;
   serializeJson(doc, out);
-  ws.textAll(out);
+  if (ws.count() > 0) {
+    ws.textAll(out);
+  }
+  if (usbSerialClientActive) {
+    sendUsbJson(out);
+  }
 }
 
 /**
@@ -324,6 +410,7 @@ bool calibStepCallback() {
   if (ws.count() > 0) {
     ws.cleanupClients();
   }
+  pollUsbSerialCommands();
   checkPauseButton();
 
   if (pauseToggleRequested) {
@@ -339,6 +426,7 @@ bool calibStepCallback() {
   unsigned long now = millis();
   if (now - lastCalibTelemetryTime >= TELEMETRY_INTERVAL_MS) {
     lastCalibTelemetryTime = now;
+    updateFlexRawReadings();
     broadcastTelemetry();
   }
   return false;
@@ -379,6 +467,7 @@ bool waitForBootButtonConfirm(const char *shortTitle, const char *logPrompt, con
   // 이전 버튼 눌림이 남아있다면 손을 뗄 때까지 대기
   while (digitalRead(PAUSE_BTN_PIN) == LOW) {
     ws.cleanupClients();
+    pollUsbSerialCommands();
     if (pauseToggleRequested) {
       pauseToggleRequested = false;
       isWaitingBootConfirm = false;
@@ -396,6 +485,7 @@ bool waitForBootButtonConfirm(const char *shortTitle, const char *logPrompt, con
   while (true) {
     unsigned long now = millis();
     ws.cleanupClients();
+    pollUsbSerialCommands();
 
     if (pauseToggleRequested) {
       pauseToggleRequested = false;
@@ -409,6 +499,7 @@ bool waitForBootButtonConfirm(const char *shortTitle, const char *logPrompt, con
     if (now - lastSampleAt >= CONTROL_INTERVAL_MS) {
       lastSampleAt = now;
       updateLocalFsrPressure();
+      updateFlexRawReadings();
     }
 
     if (now - lastTelAt >= TELEMETRY_INTERVAL_MS) {
@@ -421,6 +512,7 @@ bool waitForBootButtonConfirm(const char *shortTitle, const char *logPrompt, con
       if (digitalRead(PAUSE_BTN_PIN) == LOW) {
         while (digitalRead(PAUSE_BTN_PIN) == LOW) {
           ws.cleanupClients();
+          pollUsbSerialCommands();
           delay(10);
         }
         delay(50);
@@ -441,9 +533,11 @@ bool waitForBootButtonConfirm(const char *shortTitle, const char *logPrompt, con
  * @brief FSR 압력 <-> 플렉스 굽힘도 <-> 서보 각도 1:1:1 매칭 요약 로그 출력
  */
 void logMatchingSummary(int ch) {
+  uint16_t steps = calibrator[ch].lutSteps;
+  uint16_t midIdx = (steps >= 2) ? (steps / 2) : 0;
   uint16_t p0   = calibrator[ch].pressureCurve[0];
   uint16_t p50  = calibrator[ch].isPressureCalibrated
-                      ? calibrator[ch].pressureCurve[PRESSURE_LUT_SIZE / 2]
+                      ? calibrator[ch].pressureCurve[midIdx]
                       : (uint16_t)(calibrator[ch].pressureMax / 2);
   uint16_t p100 = calibrator[ch].pressureMax;
   uint8_t a0    = calibrator[ch].mapRatioToAngle(0.0f);
@@ -456,7 +550,7 @@ void logMatchingSummary(int ch) {
 }
 
 /**
- * @brief 사용자 맞춤형 FSR 압력 곡선(무부하 영점 + 5초 0→100% 연속 램프) 실측 및 33점 선형화 LUT 구축
+ * @brief 사용자 맞춤형 FSR 압력 곡선(무부하 영점 + 5초 0→100% 연속 램프) 실측 및 서보 LUT(lutSteps) 동일 크기 선형화 LUT 구축
  * @return true: 보정 정상 완료, false: 취소/비상 정지 요청으로 중단됨
  */
 bool calibrateFsrRange() {
@@ -486,6 +580,7 @@ bool calibrateFsrRange() {
   }
   for (int ch = 0; ch < NUM_MOTORS; ch++) {
     fsrZeroOffset[ch] = (uint16_t)(sum[ch] / FSR_ZERO_SAMPLE_COUNT);
+    rawFsrAdc[ch] = fsrZeroOffset[ch];
     filteredPressure[ch] = 0.0f;
     currentPressure[ch] = 0;
     sendSysLog("calib", "[CALIB FSR #%d] 무부하 영점 설정 완료: Offset = %u",
@@ -523,12 +618,13 @@ bool calibrateFsrRange() {
     int sampleCount = 0;
 
     while ((millis() - startMs < FSR_RAMP_CALIB_MS) && (sampleCount < FSR_RAMP_MAX_SAMPLES)) {
-      int rawAdc = (int)readFsrAdc(ch);
-      int zeroAdj = rawAdc - (int)fsrZeroOffset[ch];
+      uint16_t rawVal = readFsrAdc(ch);
+      rawFsrAdc[ch] = rawVal;
+      int zeroAdj = (int)rawVal - (int)fsrZeroOffset[ch];
       if (zeroAdj < 0)
         zeroAdj = 0;
 
-      smoothP = (0.25f * (float)zeroAdj) + (0.75f * smoothP);
+      smoothP = (0.20f * (float)zeroAdj) + (0.80f * smoothP);
       uint16_t curP = (uint16_t)constrain((int)round(smoothP), 0, 4095);
       rampBuf[sampleCount++] = curP;
       currentPressure[ch] = curP;
@@ -552,10 +648,12 @@ bool calibrateFsrRange() {
 
     if (calibrator[ch].buildPressureCurveFromRamp(rampBuf, sampleCount)) {
       config.fsr_max_pressure[ch] = calibrator[ch].pressureMax;
+      uint16_t midIdx = (calibrator[ch].lutSteps >= 2) ? (calibrator[ch].lutSteps / 2) : 0;
       sendSysLog("calib",
-                 "[CALIB FSR #%d] 33점 압력 곡선 LUT 완성! (0%%->50%%:%u->100%%:%u, 영점=%u)",
+                 "[CALIB FSR #%d] %u단계 압력 곡선 LUT 완성! (0%%->50%%:%u->100%%:%u, 영점=%u)",
                  ch + 1,
-                 calibrator[ch].pressureCurve[PRESSURE_LUT_SIZE / 2],
+                 calibrator[ch].lutSteps,
+                 calibrator[ch].pressureCurve[midIdx],
                  calibrator[ch].pressureMax,
                  fsrZeroOffset[ch]);
       logMatchingSummary(ch);
@@ -759,6 +857,208 @@ void saveSettings() {
              calibrator[MOTOR_OUTER_IDX].pressureMax);
 }
 
+// 웹소켓 및 USB 시리얼 공통 JSON 명령 처리기
+void executeCommandDoc(JsonDocument &doc, bool fromUsb = false) {
+  if (fromUsb) {
+    usbSerialClientActive = true;
+    lastUsbClientSeenMs = millis();
+  }
+
+  const char *cmd = doc["cmd"];
+  if (!cmd)
+    return;
+
+  if (strcmp(cmd, "ping") == 0) {
+    return;
+  } else if (strcmp(cmd, "disconnect_usb") == 0) {
+    usbSerialClientActive = false;
+    if (webSimEnabled && ws.count() == 0) {
+      webSimEnabled = false;
+      for (int i = 0; i < NUM_MOTORS; i++) {
+        webSimPressure[i] = 0;
+        webSimBlock[i] = false;
+      }
+    }
+    return;
+  }
+
+  const bool calibBusy = isCalibratingNow || isWaitingBootConfirm ||
+                         calibRequested || flexCalibRequested ||
+                         fsrCalibRequested;
+
+  if (strcmp(cmd, "set_alpha") == 0) {
+    config.ema_alpha = constrain(doc["val"].as<float>(), 0.05f, 0.95f);
+    sendSysLog("info",
+               "[PARAM] 발 압력 EMA 필터 계수(ema_alpha) = %.2f 즉시 적용",
+               config.ema_alpha);
+  } else if (strcmp(cmd, "set_max_step") == 0) {
+    config.max_step_alpha = constrain(doc["val"].as<float>(), 1.0f, 90.0f);
+    sendSysLog("info",
+               "[PARAM] 지수함수 최대 변화량(max_step_alpha) = %.1f° 적용",
+               config.max_step_alpha);
+  } else if (strcmp(cmd, "set_exp_k") == 0) {
+    config.exp_curve_k = constrain(doc["val"].as<float>(), 0.1f, 8.0f);
+    sendSysLog("info", "[PARAM] 지수함수 곡률 상수(exp_curve_k) = %.2f 적용",
+               config.exp_curve_k);
+  } else if (strcmp(cmd, "set_gamma") == 0) {
+    config.coupling_gamma = constrain(doc["val"].as<float>(), 0.0f, 1.0f);
+    sendSysLog(
+        "info",
+        "[PARAM] 3번 마디 전향 간섭 보상 계수(coupling_gamma) = %.2f 적용",
+        config.coupling_gamma);
+  } else if (strcmp(cmd, "set_stall_params") == 0) {
+    if (doc.containsKey("safe")) {
+      config.stall_safe_demand =
+          (uint8_t)constrain(doc["safe"].as<int>(), 30, 175);
+    }
+    if (doc.containsKey("cutoff")) {
+      config.stall_cutoff_demand = (uint8_t)constrain(
+          doc["cutoff"].as<int>(), (int)config.stall_safe_demand, 180);
+    } else {
+      config.stall_cutoff_demand =
+          (uint8_t)constrain((int)config.stall_safe_demand + 10, 40, 180);
+    }
+    if (doc.containsKey("ms")) {
+      config.stall_protect_ms =
+          (uint32_t)constrain(doc["ms"].as<long>(), 500L, 30000L);
+    }
+    sendSysLog(
+        "info",
+        "[PARAM] 과부하 제한 설정: 감지>%u°, 제한각도=%u°, 제한시간=%lums",
+        config.stall_cutoff_demand, config.stall_safe_demand,
+        (unsigned long)config.stall_protect_ms);
+  } else if (strcmp(cmd, "set_fsr_max") == 0) {
+    int ch = doc["ch"] | 1;
+    int idx = constrain(ch - 1, 0, NUM_MOTORS - 1);
+    int val = constrain(doc["val"] | DEFAULT_PRESSURE_MAX, MIN_VALID_PRESSURE_MAX, 4095);
+    calibrator[idx].setPressureMax((uint16_t)val);
+    config.fsr_max_pressure[idx] = calibrator[idx].pressureMax;
+    sendSysLog("info", "[PARAM] %d번 FSR 최대 압력 기준값(pressureMax) = %u 적용",
+               idx + 1, calibrator[idx].pressureMax);
+    broadcastConfig();
+  } else if (strcmp(cmd, "get_config") == 0) {
+    broadcastConfig();
+    if (fromUsb) {
+      broadcastTelemetry();
+    }
+  } else if (strcmp(cmd, "toggle_pause") == 0) {
+    pauseToggleRequested = true;
+  } else if (strcmp(cmd, "reset_lut") == 0) {
+    if (calibBusy) {
+      sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
+    } else {
+      resetLutRequested = true;
+    }
+  } else if (strcmp(cmd, "start_calib") == 0) {
+    if (calibBusy) {
+      sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
+    } else {
+      calibRequested = true;
+    }
+  } else if (strcmp(cmd, "calib_flex") == 0) {
+    if (calibBusy) {
+      sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
+    } else {
+      flexCalibRequested = true;
+    }
+  } else if (strcmp(cmd, "calib_fsr") == 0) {
+    if (calibBusy) {
+      sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
+    } else {
+      fsrCalibRequested = true;
+    }
+  } else if (strcmp(cmd, "zero_fsr") == 0) {
+    if (calibBusy) {
+      sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
+    } else {
+      fsrZeroRequested = true;
+    }
+  } else if (strcmp(cmd, "zero_flex") == 0) {
+    if (calibBusy) {
+      sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
+    } else {
+      flexZeroRequested = true;
+    }
+  } else if (strcmp(cmd, "save_nvs") == 0) {
+    saveNvsRequested = true;
+  } else if (strcmp(cmd, "set_sim") == 0) {
+    bool prevSim = webSimEnabled;
+    bool en = doc["enable"] | false;
+    if (en) {
+      int p1Val = constrain(doc["p1"] | 0, 0, 4095);
+      webSimPressure[MOTOR_OUTER_IDX] = (uint16_t)p1Val;
+      webSimBlock[MOTOR_OUTER_IDX] = (bool)(doc["b1"] | false);
+#if NUM_MOTORS >= 2
+      int p2Val = constrain(doc["p2"] | 0, 0, 4095);
+      webSimPressure[MOTOR_BASE_IDX] = (uint16_t)p2Val;
+      webSimBlock[MOTOR_BASE_IDX] = (bool)(doc["b2"] | false);
+#endif
+      webSimEnabled = true;
+      if (!prevSim) {
+        sendSysLog("warn",
+                   "[SIM] 웹 가상 압력 제어 모드 활성화 (실제 서보모터 연동)");
+      }
+    } else {
+      webSimEnabled = false;
+      for (int i = 0; i < NUM_MOTORS; i++) {
+        webSimPressure[i] = 0;
+        webSimBlock[i] = false;
+      }
+      if (prevSim) {
+        sendSysLog("info",
+                   "[SIM] 웹 가상 압력 제어 모드 해제 -> 유선 직결 FSR 입력 복귀");
+      }
+    }
+  }
+}
+
+/**
+ * @brief USB 시리얼 포트에서 들어오는 웹 대시보드 JSON 또는 텍스트 명령을 논블로킹으로 수신 처리
+ */
+void pollUsbSerialCommands() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (serialRxOverflow) {
+        serialRxOverflow = false;
+        serialRxLen = 0;
+        continue;
+      }
+      if (serialRxLen > 0) {
+        serialRxBuf[serialRxLen] = '\0';
+        char *start = serialRxBuf;
+        while (*start == ' ' || *start == '\t') {
+          start++;
+        }
+        size_t len = strlen(start);
+        while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+          start[--len] = '\0';
+        }
+        if (len > 0) {
+          DynamicJsonDocument doc(512);
+          if (start[0] == '{') {
+            DeserializationError err = deserializeJson(doc, start, len);
+            if (!err) {
+              executeCommandDoc(doc, true);
+            }
+          } else {
+            doc["cmd"] = start;
+            executeCommandDoc(doc, true);
+          }
+        }
+        serialRxLen = 0;
+      }
+    } else if (!serialRxOverflow) {
+      if (serialRxLen < sizeof(serialRxBuf) - 1) {
+        serialRxBuf[serialRxLen++] = c;
+      } else {
+        serialRxOverflow = true;
+        serialRxLen = 0;
+      }
+    }
+  }
+}
+
 // WebSocket 이벤트 핸들러 (async_tcp 태스크 컨텍스트에서 실행되므로
 // 서보/플래시/블로킹 작업은 메인 loop() 플래그로 위임)
 void handleWebSocketMessage(void *arg, uint8_t *data, size_t len) {
@@ -769,130 +1069,7 @@ void handleWebSocketMessage(void *arg, uint8_t *data, size_t len) {
     DeserializationError err = deserializeJson(doc, (const char *)data, len);
     if (err)
       return;
-
-    const char *cmd = doc["cmd"];
-    if (!cmd)
-      return;
-
-    const bool calibBusy = isCalibratingNow || isWaitingBootConfirm ||
-                           calibRequested || flexCalibRequested ||
-                           fsrCalibRequested;
-
-    if (strcmp(cmd, "set_alpha") == 0) {
-      config.ema_alpha = constrain(doc["val"].as<float>(), 0.05f, 0.95f);
-      sendSysLog("info",
-                 "[PARAM] 발 압력 EMA 필터 계수(ema_alpha) = %.2f 즉시 적용",
-                 config.ema_alpha);
-    } else if (strcmp(cmd, "set_max_step") == 0) {
-      config.max_step_alpha = constrain(doc["val"].as<float>(), 1.0f, 90.0f);
-      sendSysLog("info",
-                 "[PARAM] 지수함수 최대 변화량(max_step_alpha) = %.1f° 적용",
-                 config.max_step_alpha);
-    } else if (strcmp(cmd, "set_exp_k") == 0) {
-      config.exp_curve_k = constrain(doc["val"].as<float>(), 0.1f, 8.0f);
-      sendSysLog("info", "[PARAM] 지수함수 곡률 상수(exp_curve_k) = %.2f 적용",
-                 config.exp_curve_k);
-    } else if (strcmp(cmd, "set_gamma") == 0) {
-      config.coupling_gamma = constrain(doc["val"].as<float>(), 0.0f, 1.0f);
-      sendSysLog(
-          "info",
-          "[PARAM] 3번 마디 전향 간섭 보상 계수(coupling_gamma) = %.2f 적용",
-          config.coupling_gamma);
-    } else if (strcmp(cmd, "set_stall_params") == 0) {
-      if (doc.containsKey("safe")) {
-        config.stall_safe_demand =
-            (uint8_t)constrain(doc["safe"].as<int>(), 30, 175);
-      }
-      if (doc.containsKey("cutoff")) {
-        config.stall_cutoff_demand = (uint8_t)constrain(
-            doc["cutoff"].as<int>(), (int)config.stall_safe_demand, 180);
-      } else {
-        config.stall_cutoff_demand =
-            (uint8_t)constrain((int)config.stall_safe_demand + 10, 40, 180);
-      }
-      if (doc.containsKey("ms")) {
-        config.stall_protect_ms =
-            (uint32_t)constrain(doc["ms"].as<long>(), 500L, 30000L);
-      }
-      sendSysLog(
-          "info",
-          "[PARAM] 과부하 제한 설정: 감지>%u°, 제한각도=%u°, 제한시간=%lums",
-          config.stall_cutoff_demand, config.stall_safe_demand,
-          (unsigned long)config.stall_protect_ms);
-    } else if (strcmp(cmd, "set_fsr_max") == 0) {
-      int ch = doc["ch"] | 1;
-      int idx = constrain(ch - 1, 0, NUM_MOTORS - 1);
-      int val = constrain(doc["val"] | DEFAULT_PRESSURE_MAX, MIN_VALID_PRESSURE_MAX, 4095);
-      calibrator[idx].setPressureMax((uint16_t)val);
-      config.fsr_max_pressure[idx] = calibrator[idx].pressureMax;
-      sendSysLog("info", "[PARAM] %d번 FSR 최대 압력 기준값(pressureMax) = %u 적용",
-                 idx + 1, calibrator[idx].pressureMax);
-      broadcastConfig();
-    } else if (strcmp(cmd, "get_config") == 0) {
-      broadcastConfig();
-    } else if (strcmp(cmd, "toggle_pause") == 0) {
-      pauseToggleRequested = true;
-    } else if (strcmp(cmd, "reset_lut") == 0) {
-      if (calibBusy) {
-        sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
-      } else {
-        resetLutRequested = true;
-      }
-    } else if (strcmp(cmd, "start_calib") == 0) {
-      if (calibBusy) {
-        sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
-      } else {
-        calibRequested = true;
-      }
-    } else if (strcmp(cmd, "calib_flex") == 0) {
-      if (calibBusy) {
-        sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
-      } else {
-        flexCalibRequested = true;
-      }
-    } else if (strcmp(cmd, "calib_fsr") == 0) {
-      if (calibBusy) {
-        sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
-      } else {
-        fsrCalibRequested = true;
-      }
-    } else if (strcmp(cmd, "zero_fsr") == 0) {
-      if (calibBusy) {
-        sendSysLog("warn", "[CALIB] 이미 캘리브레이션이 진행/대기 중입니다. 먼저 완료하거나 취소하세요.");
-      } else {
-        fsrZeroRequested = true;
-      }
-    } else if (strcmp(cmd, "save_nvs") == 0) {
-      saveNvsRequested = true;
-    } else if (strcmp(cmd, "set_sim") == 0) {
-      bool prevSim = webSimEnabled;
-      bool en = doc["enable"] | false;
-      if (en) {
-        int p1Val = constrain(doc["p1"] | 0, 0, 4095);
-        webSimPressure[MOTOR_OUTER_IDX] = (uint16_t)p1Val;
-        webSimBlock[MOTOR_OUTER_IDX] = (bool)(doc["b1"] | false);
-#if NUM_MOTORS >= 2
-        int p2Val = constrain(doc["p2"] | 0, 0, 4095);
-        webSimPressure[MOTOR_BASE_IDX] = (uint16_t)p2Val;
-        webSimBlock[MOTOR_BASE_IDX] = (bool)(doc["b2"] | false);
-#endif
-        webSimEnabled = true;
-        if (!prevSim) {
-          sendSysLog("warn",
-                     "[SIM] 웹 가상 압력 제어 모드 활성화 (실제 서보모터 연동)");
-        }
-      } else {
-        webSimEnabled = false;
-        for (int i = 0; i < NUM_MOTORS; i++) {
-          webSimPressure[i] = 0;
-          webSimBlock[i] = false;
-        }
-        if (prevSim) {
-          sendSysLog("info",
-                     "[SIM] 웹 가상 압력 제어 모드 해제 -> 유선 직결 FSR 입력 복귀");
-        }
-      }
-    }
+    executeCommandDoc(doc, false);
   }
 }
 
@@ -907,7 +1084,7 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
       broadcastTelemetry();
     }
   } else if (type == WS_EVT_DISCONNECT) {
-    if (webSimEnabled && ws.count() == 0) {
+    if (webSimEnabled && ws.count() == 0 && !usbSerialClientActive) {
       webSimEnabled = false;
       for (int i = 0; i < NUM_MOTORS; i++) {
         webSimPressure[i] = 0;
@@ -921,12 +1098,12 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
   }
 }
 
-// 실시간 텔레메트리 웹 브로드캐스트
+// 실시간 텔레메트리 웹 브로드캐스트 (Wi-Fi WebSocket 및 USB 웹 시리얼)
 void broadcastTelemetry() {
-  if (ws.count() == 0)
+  if (ws.count() == 0 && !usbSerialClientActive)
     return;
 
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<1792> doc;
   doc["type"] = "telemetry";
   doc["motors"] = NUM_MOTORS;
   doc["sim"] = (bool)webSimEnabled;
@@ -935,6 +1112,11 @@ void broadcastTelemetry() {
   bool useSimVal = webSimEnabled && !isCalibratingNow;
   doc["p"] = useSimVal ? webSimPressure[MOTOR_OUTER_IDX]
                        : currentPressure[MOTOR_OUTER_IDX];
+  doc["fsr_raw"] = rawFsrAdc[MOTOR_OUTER_IDX];
+  doc["flex_adc"] = rawFlexAdc[MOTOR_OUTER_IDX];
+  doc["flex_ok"] = flexSensorValid[MOTOR_OUTER_IDX];
+  doc["fext"] = calibrator[MOTOR_OUTER_IDX].flexAdcExtend;
+  doc["fflx"] = calibrator[MOTOR_OUTER_IDX].flexAdcFlex;
   doc["pmax1"] = calibrator[MOTOR_OUTER_IDX].pressureMax;
   doc["pcal1"] = calibrator[MOTOR_OUTER_IDX].isPressureCalibrated;
   doc["zero1"] = fsrZeroOffset[MOTOR_OUTER_IDX];
@@ -952,6 +1134,11 @@ void broadcastTelemetry() {
   // 2번 모터 (손날 쪽 3번 마디) 상태
   doc["p2"] = useSimVal ? webSimPressure[MOTOR_BASE_IDX]
                         : currentPressure[MOTOR_BASE_IDX];
+  doc["fsr_raw2"] = rawFsrAdc[MOTOR_BASE_IDX];
+  doc["flex_adc2"] = rawFlexAdc[MOTOR_BASE_IDX];
+  doc["flex_ok2"] = flexSensorValid[MOTOR_BASE_IDX];
+  doc["fext2"] = calibrator[MOTOR_BASE_IDX].flexAdcExtend;
+  doc["fflx2"] = calibrator[MOTOR_BASE_IDX].flexAdcFlex;
   doc["pmax2"] = calibrator[MOTOR_BASE_IDX].pressureMax;
   doc["pcal2"] = calibrator[MOTOR_BASE_IDX].isPressureCalibrated;
   doc["zero2"] = fsrZeroOffset[MOTOR_BASE_IDX];
@@ -975,7 +1162,12 @@ void broadcastTelemetry() {
 
   String output;
   serializeJson(doc, output);
-  ws.textAll(output);
+  if (ws.count() > 0) {
+    ws.textAll(output);
+  }
+  if (usbSerialClientActive) {
+    sendUsbJson(output);
+  }
 }
 
 void setup() {
@@ -1022,8 +1214,9 @@ void setup() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP("Sixth-Finger-AP", "", WIFI_AP_CHANNEL);
 
-  // Wi-Fi SoftAP 활성화 상태의 3.3V 기준선에 맞춰 유선 FSR 무부하 영점 보정
+  // Wi-Fi SoftAP 활성화 상태의 3.3V 기준선에 맞춰 유선 FSR 무부하 영점 및 플렉스 기본상태 기준점 측정
   calibrateFsrZeroOffset();
+  calibrateFlexZeroOffset(false);
 
   // 웹서버 시작
   ws.onEvent(onWsEvent);
@@ -1036,9 +1229,15 @@ void setup() {
 void loop() {
   unsigned long now = millis();
   ws.cleanupClients();
+  pollUsbSerialCommands();
 
-  // 모든 웹 클라이언트 연결이 끊겼다면 가상 압력 제어 모드를 즉시 해제해 안전 복귀
-  if (webSimEnabled && ws.count() == 0) {
+  if (usbSerialClientActive &&
+      (now - lastUsbClientSeenMs > USB_CLIENT_TIMEOUT_MS)) {
+    usbSerialClientActive = false;
+  }
+
+  // 모든 웹 클라이언트(Wi-Fi/USB) 연결이 끊겼다면 가상 압력 제어 모드를 즉시 해제해 안전 복귀
+  if (webSimEnabled && ws.count() == 0 && !usbSerialClientActive) {
     webSimEnabled = false;
     for (int i = 0; i < NUM_MOTORS; i++) {
       webSimPressure[i] = 0;
@@ -1076,6 +1275,14 @@ void loop() {
   if (fsrZeroRequested) {
     fsrZeroRequested = false;
     calibrateFsrZeroOffset();
+    broadcastConfig();
+    broadcastTelemetry();
+    lastControlTime = millis();
+  }
+
+  if (flexZeroRequested) {
+    flexZeroRequested = false;
+    calibrateFlexZeroOffset(true);
     broadcastConfig();
     broadcastTelemetry();
     lastControlTime = millis();
@@ -1133,11 +1340,13 @@ void loop() {
 
     // 1. 각 플렉스 센서를 통해 현재 실제 마디 각도(currentAngle) 측정
     for (int i = 0; i < NUM_MOTORS; i++) {
+      uint16_t flexAdc = calibrator[i].readFlexAdc();
+      rawFlexAdc[i] = flexAdc;
+      flexSensorValid[i] = calibrator[i].isFlexSensorValid(flexAdc);
       if (webSimEnabled && webSimBlock[i]) {
         continue;
       }
-      uint16_t flexAdc = calibrator[i].readFlexAdc();
-      if (calibrator[i].isFlexSensorValid(flexAdc)) {
+      if (flexSensorValid[i]) {
         currentAngle[i] = calibrator[i].readCurrentServoAngle(flexAdc);
       } else {
         currentAngle[i] = servoTargetAngle[i];
@@ -1267,5 +1476,23 @@ void loop() {
   if (now - lastTelemetryTime >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryTime = now;
     broadcastTelemetry();
+  }
+
+  // USB 시리얼 모니터용 1초 주기 원시 ADC 진단 출력 (웹 시리얼 연결 중에는 JSON 대역폭 보호를 위해 생략)
+  static unsigned long lastSerialAdcTime = 0;
+  if (!isCalibratingNow && !isWaitingBootConfirm && !usbSerialClientActive &&
+      (now - lastSerialAdcTime >= 1000)) {
+    lastSerialAdcTime = now;
+#if NUM_MOTORS >= 2
+    Serial.printf("[ADC] FSR1(raw=%u,zero=%u,p=%u) FLEX1(adc=%u,%s,%u°) | FSR2(raw=%u,zero=%u,p=%u) FLEX2(adc=%u,%s,%u°)\n",
+                  rawFsrAdc[0], fsrZeroOffset[0], currentPressure[0],
+                  rawFlexAdc[0], flexSensorValid[0] ? "OK" : "ERR", currentAngle[0],
+                  rawFsrAdc[1], fsrZeroOffset[1], currentPressure[1],
+                  rawFlexAdc[1], flexSensorValid[1] ? "OK" : "ERR", currentAngle[1]);
+#else
+    Serial.printf("[ADC] FSR1(raw=%u,zero=%u,p=%u) | FLEX1(adc=%u,%s,%u°)\n",
+                  rawFsrAdc[0], fsrZeroOffset[0], currentPressure[0],
+                  rawFlexAdc[0], flexSensorValid[0] ? "OK" : "ERR", currentAngle[0]);
+#endif
   }
 }

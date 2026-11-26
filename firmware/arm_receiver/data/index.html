@@ -184,6 +184,8 @@
     .metric-val.warn { color: var(--warn); }
     .metric-val.purple { color: var(--purple); }
     .metric-sub { font-size: 0.7rem; color: var(--text-muted); margin-top: 2px; }
+    .metric-sub.adc-sub { font-family: "Consolas", "Monaco", monospace; font-size: 0.68rem; color: var(--primary); opacity: 0.9; margin-top: 3px; }
+    .metric-sub.adc-sub.adc-err { color: var(--danger); font-weight: 700; opacity: 1; }
 
     /* 프로그레스 & 가동범위 바 */
     .bar-wrap { margin-top: 8px; }
@@ -415,6 +417,9 @@
           <div id="wsDot" class="dot"></div>
           <span id="wsStatusText">연결 대기중</span>
         </div>
+        <button id="btnUsbSerial" class="btn btn-primary" style="padding: 6px 12px; font-size: 0.78rem;" onclick="toggleUsbSerial()">
+          🔌 USB 유선 연결
+        </button>
         <button id="btnCalibQuick" class="btn btn-accent" style="padding: 6px 12px; font-size: 0.78rem;" onclick="triggerCalibration()">
           🔄 재캘리브레이션
         </button>
@@ -484,12 +489,14 @@
             <div class="metric-box">
               <div class="metric-label">압력 목표 각도 (Desired)</div>
               <div id="m1Desired" class="metric-val">0°</div>
-              <div class="metric-sub">FSR 1: <span id="m1Pressure">0</span> / <span id="m1Pmax">4095</span> (<span id="m1Pct">0</span>%)</div>
+              <div class="metric-sub">FSR 1: <span id="m1Pressure">0</span> / <span id="m1Pmax">1500</span> (<span id="m1Pct">0</span>%)</div>
+              <div class="metric-sub adc-sub">ADC: <span id="m1FsrRaw">0</span> (영점 <span id="m1FsrZero">0</span>)</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">플렉스 현재 각도 (Current)</div>
               <div id="m1Current" class="metric-val green">0°</div>
               <div class="metric-sub">요구치(Demand): <span id="m1Demand">0°</span></div>
+              <div id="m1FlexAdcWrap" class="metric-sub adc-sub" title="기준 ADC: 880(신전) → 414(굴곡)">Flex ADC: <span id="m1FlexAdc">0</span> (<span id="m1FlexBase">기본 880 · 0.71V</span>)<span id="m1FlexWarn"></span></div>
             </div>
 
             <!-- 지수함수를 거쳐 도출되는 서보 실제 각도 변화 목표량(α) 및 지령 각도 -->
@@ -536,12 +543,14 @@
             <div class="metric-box">
               <div class="metric-label">압력 목표 각도 (Desired)</div>
               <div id="m2Desired" class="metric-val">0°</div>
-              <div class="metric-sub">FSR 2: <span id="m2Pressure">0</span> / <span id="m2Pmax">4095</span> (<span id="m2Pct">0</span>%)</div>
+              <div class="metric-sub">FSR 2: <span id="m2Pressure">0</span> / <span id="m2Pmax">1500</span> (<span id="m2Pct">0</span>%)</div>
+              <div class="metric-sub adc-sub">ADC: <span id="m2FsrRaw">0</span> (영점 <span id="m2FsrZero">0</span>)</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">플렉스 현재 각도 (Current)</div>
               <div id="m2Current" class="metric-val green">0°</div>
               <div class="metric-sub">요구치(Demand): <span id="m2Demand">0°</span></div>
+              <div id="m2FlexAdcWrap" class="metric-sub adc-sub" title="기준 ADC: 890(신전) → 440(굴곡)">Flex ADC: <span id="m2FlexAdc">0</span> (<span id="m2FlexBase">기본 890 · 0.72V</span>)<span id="m2FlexWarn"></span></div>
             </div>
 
             <!-- 지수함수 + 전향 교차 결합 보상을 거친 실제 각도 변화 목표량(α₂_final) -->
@@ -589,14 +598,14 @@
               <span>1번 FSR 압력 (1·2번 마디): <strong id="simP1Disp">0</strong></span>
               <span>물체 접촉(현재각 고정): <input type="checkbox" id="simBlock1" onchange="onSimInput()"></span>
             </div>
-            <input type="range" id="simP1Slider" min="0" max="4095" step="15" value="0" oninput="onSimInput()">
+            <input type="range" id="simP1Slider" min="0" max="1500" step="15" value="0" oninput="onSimInput()">
           </div>
           <div>
             <div class="bar-label-row">
               <span>2번 FSR 압력 (3번 마디): <strong id="simP2Disp">0</strong></span>
               <span>물체 접촉(현재각 고정): <input type="checkbox" id="simBlock2" onchange="onSimInput()"></span>
             </div>
-            <input type="range" id="simP2Slider" min="0" max="4095" step="15" value="0" oninput="onSimInput()">
+            <input type="range" id="simP2Slider" min="0" max="1500" step="15" value="0" oninput="onSimInput()">
           </div>
         </div>
       </div>
@@ -706,19 +715,19 @@
           <div class="param-item">
             <div class="param-top">
               <span class="param-title">6. 사용자 FSR 최대 압력 기준값 (fsr_max_pressure)</span>
-              <span id="val_fsr_max" class="param-badge">FSR1: 4095</span>
+              <span id="val_fsr_max" class="param-badge">FSR1: 1500</span>
             </div>
             <p class="param-desc">사용자가 평상시 최대로 밟을 때 나오는 압력값을 100% 풀스케일(최대 굴곡 각도)로 설정해, 낮은 압력에서도 LUT 전체 가동범위를 온전히 쓰도록 조정합니다.</p>
             <div style="display:flex; flex-direction:column; gap:8px; margin-top:6px;">
               <div class="slider-row">
                 <span style="font-size:0.78rem; width:130px; color:var(--text-muted);">1번 FSR 최대치:</span>
-                <input type="range" id="rng_pmax1" min="100" max="4095" step="10" value="4095" oninput="syncPmaxUI(1, this.value)" onchange="applyPmax(1, this.value)">
-                <input type="number" id="num_pmax1" min="100" max="4095" step="10" value="4095" onchange="syncPmaxUI(1, this.value); applyPmax(1, this.value)">
+                <input type="range" id="rng_pmax1" min="100" max="4095" step="10" value="1500" oninput="syncPmaxUI(1, this.value)" onchange="applyPmax(1, this.value)">
+                <input type="number" id="num_pmax1" min="100" max="4095" step="10" value="1500" onchange="syncPmaxUI(1, this.value); applyPmax(1, this.value)">
               </div>
               <div class="slider-row" id="pmax2Row">
                 <span style="font-size:0.78rem; width:130px; color:var(--text-muted);">2번 FSR 최대치:</span>
-                <input type="range" id="rng_pmax2" min="100" max="4095" step="10" value="4095" oninput="syncPmaxUI(2, this.value)" onchange="applyPmax(2, this.value)">
-                <input type="number" id="num_pmax2" min="100" max="4095" step="10" value="4095" onchange="syncPmaxUI(2, this.value); applyPmax(2, this.value)">
+                <input type="range" id="rng_pmax2" min="100" max="4095" step="10" value="1500" oninput="syncPmaxUI(2, this.value)" onchange="applyPmax(2, this.value)">
+                <input type="number" id="num_pmax2" min="100" max="4095" step="10" value="1500" onchange="syncPmaxUI(2, this.value); applyPmax(2, this.value)">
               </div>
             </div>
           </div>
@@ -744,7 +753,10 @@
           <button class="btn" id="btnZeroFsr" onclick="sendCmd('zero_fsr')">
             ⚖️ FSR 무부하 영점만 재보정
           </button>
-          <button class="btn btn-warn" id="btnResetLut" onclick="sendCmd('reset_lut')">
+          <button class="btn" id="btnZeroFlex" onclick="sendCmd('zero_flex')">
+            📏 플렉스 기본상태(0°) 기준점 저장
+          </button>
+          <button class="btn btn-warn btn-full" id="btnResetLut" onclick="sendCmd('reset_lut')">
             📐 arccos 기본 LUT로 초기화
           </button>
           <button class="btn btn-primary btn-full" id="btnSaveNvs" onclick="sendCmd('save_nvs')">
@@ -770,7 +782,7 @@
         <div id="terminalBox" class="terminal-box"></div>
 
         <div class="terminal-controls">
-          <input type="text" id="manualCmdInput" class="cmd-input" placeholder='수동 명령 입력 (예: {"cmd":"get_config"} 또는 start_calib, calib_flex, calib_fsr, zero_fsr, save_nvs, toggle_pause)' onkeydown="if(event.key==='Enter') sendManualCmd()">
+          <input type="text" id="manualCmdInput" class="cmd-input" placeholder='수동 명령 입력 (예: {"cmd":"get_config"} 또는 start_calib, calib_flex, calib_fsr, zero_fsr, zero_flex, save_nvs, toggle_pause)' onkeydown="if(event.key==='Enter') sendManualCmd()">
           <button class="btn btn-primary" onclick="sendManualCmd()">전송</button>
         </div>
       </div>
@@ -789,6 +801,13 @@
   <script>
     let ws = null;
     let wsConnected = false;
+    let wsReconnectTimer = null;
+    let usbPort = null;
+    let usbReader = null;
+    let usbWriter = null;
+    let usbConnected = false;
+    let usbKeepAliveTimer = null;
+    let usbDisconnecting = false;
     let isSimMode = false;
     let logCount = 0;
     let lastSimSendAt = 0;
@@ -803,14 +822,14 @@
       stall_safe: 140,
       stall_cut: 150,
       stall_sec: 5.0,
-      pmax1: 4095,
-      pmax2: 4095
+      pmax1: 1500,
+      pmax2: 1500
     };
 
     let state = {
       motors: 2,
-      p1: 0, pmax1: 4095, pcal1: false, zero1: 0, des1: 0, a1: 0, dem1: 0, step1: 0, target1: 0, ext1: 0, flx1: 180, cal1: false, stall1: false,
-      p2: 0, pmax2: 4095, pcal2: false, zero2: 0, des2: 0, a2: 0, dem2: 0, step2: 0, pure2: 0, target2: 0, ext2: 0, flx2: 180, cal2: false, stall2: false,
+      p1: 0, fsrRaw1: 0, flexAdc1: 0, flexOk1: true, fext1: 880, fflx1: 414, pmax1: 1500, pcal1: false, zero1: 0, des1: 0, a1: 0, dem1: 0, step1: 0, target1: 0, ext1: 0, flx1: 180, cal1: false, stall1: false,
+      p2: 0, fsrRaw2: 0, flexAdc2: 0, flexOk2: true, fext2: 890, fflx2: 440, pmax2: 1500, pcal2: false, zero2: 0, des2: 0, a2: 0, dem2: 0, step2: 0, pure2: 0, target2: 0, ext2: 0, flx2: 180, cal2: false, stall2: false,
       paused: false, calibrating: false, calibWait: false, calibMsg: ''
     };
 
@@ -935,12 +954,15 @@
     function renderMonitoring() {
       // 상단 요약 배지
       const pillOnline = document.getElementById('pillOnline');
-      if (isSimMode && isWsOpen()) {
+      if (isSimMode && isBoardConnected()) {
         pillOnline.textContent = '🎛️ 웹 가상압력 구동중';
         pillOnline.className = 'val val-warn';
       } else if (isSimMode) {
         pillOnline.textContent = '💻 PC 오프라인 시뮬';
         pillOnline.className = 'val val-warn';
+      } else if (usbConnected) {
+        pillOnline.textContent = '🔌 유선 직결 (USB)';
+        pillOnline.className = 'val val-ok';
       } else {
         pillOnline.textContent = '🔌 유선 직결 (50Hz)';
         pillOnline.className = 'val val-ok';
@@ -1022,6 +1044,7 @@
       const btnCalibFlex = document.getElementById('btnCalibFlex');
       const btnCalibFsr = document.getElementById('btnCalibFsr');
       const btnZeroFsr = document.getElementById('btnZeroFsr');
+      const btnZeroFlex = document.getElementById('btnZeroFlex');
       const btnResetLut = document.getElementById('btnResetLut');
       const simP1Slider = document.getElementById('simP1Slider');
       const simP2Slider = document.getElementById('simP2Slider');
@@ -1061,6 +1084,7 @@
       if (btnCalibFlex) btnCalibFlex.disabled = calibActive;
       if (btnCalibFsr) btnCalibFsr.disabled = calibActive;
       if (btnZeroFsr) btnZeroFsr.disabled = calibActive;
+      if (btnZeroFlex) btnZeroFlex.disabled = calibActive;
       if (btnResetLut) btnResetLut.disabled = calibActive;
 
       const pillStall = document.getElementById('pillStall');
@@ -1078,15 +1102,31 @@
       document.getElementById('m1Pressure').textContent = state.p1;
       document.getElementById('m1Pmax').textContent = state.pmax1;
       document.getElementById('m1Pct').textContent = pct1;
+      document.getElementById('m1FsrRaw').textContent = state.fsrRaw1;
+      document.getElementById('m1FsrZero').textContent = state.zero1;
       document.getElementById('m1Desired').textContent = state.des1 + '°';
       document.getElementById('m1Current').textContent = state.a1 + '°';
       document.getElementById('m1Demand').textContent = (state.dem1 > 0 ? '+' : '') + state.dem1 + '°';
+      document.getElementById('m1FlexAdc').textContent = state.flexAdc1;
+      const m1FlexBase = document.getElementById('m1FlexBase');
+      if (m1FlexBase) {
+        const v1 = ((state.fext1 / 4095) * 3.3).toFixed(2);
+        m1FlexBase.textContent = `기본 ${state.fext1} · ${v1}V`;
+      }
+      const m1FlexWrap = document.getElementById('m1FlexAdcWrap');
+      const m1FlexWarn = document.getElementById('m1FlexWarn');
+      if (m1FlexWrap && m1FlexWarn) {
+        m1FlexWrap.title = `기준 ADC: ${state.fext1}(신전) → ${state.fflx1}(굴곡)`;
+        const flexInvalid1 = isBoardConnected() && !state.flexOk1;
+        m1FlexWrap.classList.toggle('adc-err', flexInvalid1);
+        m1FlexWarn.textContent = flexInvalid1 ? ' (범위밖)' : '';
+      }
       document.getElementById('m1StepAlpha').textContent = (state.step1 > 0 ? '+' : '') + state.step1 + '°';
       document.getElementById('m1ServoTarget').textContent = state.target1 + '°';
 
       const steps1 = Math.max(2, state.flx1 - state.ext1 + 1);
       document.getElementById('m1LimitText').textContent = `${state.ext1}° ~ ${state.flx1}° (${steps1}단계)`;
-      document.getElementById('m1CalBadge').textContent = `${state.cal1 ? '✅ 플렉스 보정' : '📐 arccos'} | ${state.pcal1 ? '✅ 33점 압력곡선' : '📏 선형 스케일'}`;
+      document.getElementById('m1CalBadge').textContent = `${state.cal1 ? '✅ 플렉스 보정' : '📐 arccos'} | ${state.pcal1 ? `✅ ${steps1}단계 압력곡선` : '📏 선형 스케일'}`;
       document.getElementById('m1StallText').textContent = state.stall1 ? `⚠️ 과부하 제한 발동 (${params.stall_safe}°)` : '과부하 없음';
       document.getElementById('m1StallText').style.color = state.stall1 ? 'var(--danger)' : 'var(--text-muted)';
 
@@ -1100,16 +1140,32 @@
       document.getElementById('m2Pressure').textContent = state.p2;
       document.getElementById('m2Pmax').textContent = state.pmax2;
       document.getElementById('m2Pct').textContent = pct2;
+      document.getElementById('m2FsrRaw').textContent = state.fsrRaw2;
+      document.getElementById('m2FsrZero').textContent = state.zero2;
       document.getElementById('m2Desired').textContent = state.des2 + '°';
       document.getElementById('m2Current').textContent = state.a2 + '°';
       document.getElementById('m2Demand').textContent = (state.dem2 > 0 ? '+' : '') + state.dem2 + '°';
+      document.getElementById('m2FlexAdc').textContent = state.flexAdc2;
+      const m2FlexBase = document.getElementById('m2FlexBase');
+      if (m2FlexBase) {
+        const v2 = ((state.fext2 / 4095) * 3.3).toFixed(2);
+        m2FlexBase.textContent = `기본 ${state.fext2} · ${v2}V`;
+      }
+      const m2FlexWrap = document.getElementById('m2FlexAdcWrap');
+      const m2FlexWarn = document.getElementById('m2FlexWarn');
+      if (m2FlexWrap && m2FlexWarn) {
+        m2FlexWrap.title = `기준 ADC: ${state.fext2}(신전) → ${state.fflx2}(굴곡)`;
+        const flexInvalid2 = isBoardConnected() && !state.flexOk2;
+        m2FlexWrap.classList.toggle('adc-err', flexInvalid2);
+        m2FlexWarn.textContent = flexInvalid2 ? ' (범위밖)' : '';
+      }
       document.getElementById('m2StepAlpha').textContent = (state.step2 > 0 ? '+' : '') + state.step2 + '°';
       document.getElementById('m2PureAlpha').textContent = (state.pure2 > 0 ? '+' : '') + state.pure2 + '°';
       document.getElementById('m2ServoTarget').textContent = state.target2 + '°';
 
       const steps2 = Math.max(2, state.flx2 - state.ext2 + 1);
       document.getElementById('m2LimitText').textContent = `${state.ext2}° ~ ${state.flx2}° (${steps2}단계)`;
-      document.getElementById('m2CalBadge').textContent = `${state.cal2 ? '✅ 플렉스 보정' : '📐 arccos'} | ${state.pcal2 ? '✅ 33점 압력곡선' : '📏 선형 스케일'}`;
+      document.getElementById('m2CalBadge').textContent = `${state.cal2 ? '✅ 플렉스 보정' : '📐 arccos'} | ${state.pcal2 ? `✅ ${steps2}단계 압력곡선` : '📏 선형 스케일'}`;
       document.getElementById('m2StallText').textContent = state.stall2 ? `⚠️ 과부하 제한 발동 (${params.stall_safe}°)` : '과부하 없음';
       document.getElementById('m2StallText').style.color = state.stall2 ? 'var(--danger)' : 'var(--text-muted)';
 
@@ -1133,7 +1189,7 @@
         document.getElementById('val_exp_k').textContent = num.toFixed(2);
       }
       drawExpCurve();
-      if (isSimMode && !isWsOpen()) runOfflineSimStep();
+      if (isSimMode && !isBoardConnected()) runOfflineSimStep();
     }
 
     function syncStallUI(fromNumber = false) {
@@ -1174,22 +1230,22 @@
     }
 
     function syncPmaxUI(ch, val) {
-      const clamped = Math.min(4095, Math.max(100, parseInt(val) || 4095));
+      const clamped = Math.min(4095, Math.max(100, parseInt(val) || 1500));
       params['pmax' + ch] = clamped;
       state['pmax' + ch] = clamped;
       document.getElementById('rng_pmax' + ch).value = clamped;
       document.getElementById('num_pmax' + ch).value = clamped;
-      const mode1 = state.pcal1 ? '33점곡선' : '선형';
-      const mode2 = state.pcal2 ? '33점곡선' : '선형';
+      const mode1 = state.pcal1 ? '보정곡선' : '선형';
+      const mode2 = state.pcal2 ? '보정곡선' : '선형';
       document.getElementById('val_fsr_max').textContent = state.motors === 1
         ? `FSR1: ${params.pmax1} (${mode1})`
         : `FSR1: ${params.pmax1} (${mode1}) / FSR2: ${params.pmax2} (${mode2})`;
       renderMonitoring();
-      if (isSimMode && !isWsOpen()) runOfflineSimStep();
+      if (isSimMode && !isBoardConnected()) runOfflineSimStep();
     }
 
     function applyPmax(ch, val) {
-      const clamped = Math.min(4095, Math.max(100, parseInt(val) || 4095));
+      const clamped = Math.min(4095, Math.max(100, parseInt(val) || 1500));
       sendCmd('set_fsr_max', { ch, val: clamped });
     }
 
@@ -1210,15 +1266,17 @@
     }
 
     function triggerFsrCalibration() {
-      appendLog('calib', '사용자 FSR 33점 압력 곡선 보정(BOOT 확인 -> 3초 카운트다운 -> 영점 -> 5초 연속 램프) 요청을 전송했습니다.');
+      appendLog('calib', '사용자 FSR 압력 곡선 보정(BOOT 확인 -> 3초 카운트다운 -> 영점 -> 5초 연속 램프) 요청을 전송했습니다.');
       sendCmd('calib_fsr');
     }
 
-    // 명령 전송
+    // 명령 전송 (Wi-Fi WebSocket 또는 USB 웹 시리얼)
     function sendCmd(cmd, payload = {}) {
       const packet = JSON.stringify({ cmd, ...payload });
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (isWsOpen()) {
         ws.send(packet);
+      } else if (usbConnected) {
+        sendUsbPacket(packet);
       } else {
         appendLog('warn', `[시뮬레이션 명령 실행] ${packet}`);
         if (cmd === 'toggle_pause') {
@@ -1234,14 +1292,16 @@
           renderMonitoring();
         } else if (cmd === 'zero_fsr') {
           appendLog('calib', '[FSR] 시뮬레이션: 유선 직결 FSR 무부하 영점 재보정 명령 확인됨');
+        } else if (cmd === 'zero_flex') {
+          appendLog('calib', '[FLEX] 시뮬레이션: 플렉스 센서 기본상태(0°) 전압/ADC 기준점 저장 명령 확인됨');
         } else if (cmd === 'start_calib') {
           appendLog('calib', '[CALIB] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕 + 5초 압력곡선 1:1 매칭 전체 재캘리브레이션 명령 확인됨');
         } else if (cmd === 'calib_flex') {
           appendLog('calib', '[CALIB FLEX] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 30ms/° 스윕 모터 한계각 단독 재보정 명령 확인됨');
         } else if (cmd === 'calib_fsr') {
-          appendLog('calib', '[CALIB FSR] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 5초 연속 램프 측정을 통해 33점 압력 곡선을 생성하는 명령 확인됨');
+          appendLog('calib', '[CALIB FSR] 시뮬레이션: BOOT 확인 -> 3초 카운트다운 -> 5초 연속 램프 측정을 통해 서보 LUT와 동일 크기의 압력 곡선을 생성하는 명령 확인됨');
         } else if (cmd === 'set_fsr_max') {
-          syncPmaxUI(payload.ch || 1, payload.val || 4095);
+          syncPmaxUI(payload.ch || 1, payload.val || 1500);
         }
       }
     }
@@ -1268,19 +1328,61 @@
       return !!(ws && ws.readyState === WebSocket.OPEN);
     }
 
+    function isBoardConnected() {
+      return isWsOpen() || usbConnected;
+    }
+
+    function updateConnectionBadge() {
+      const dot = document.getElementById('wsDot');
+      const txt = document.getElementById('wsStatusText');
+      const usbBtn = document.getElementById('btnUsbSerial');
+      if (usbConnected) {
+        if (dot) dot.className = 'dot online';
+        if (txt) txt.textContent = 'ESP32 USB 유선 연결됨';
+        if (usbBtn) {
+          usbBtn.textContent = '🔌 USB 연결 해제';
+          usbBtn.className = 'btn btn-danger';
+        }
+      } else if (wsConnected) {
+        if (dot) dot.className = 'dot online';
+        if (txt) txt.textContent = 'ESP32 Wi-Fi 연결됨';
+        if (usbBtn) {
+          usbBtn.textContent = '🔌 USB 유선 연결';
+          usbBtn.className = 'btn btn-primary';
+        }
+      } else if (isSimMode) {
+        if (dot) dot.className = 'dot sim';
+        if (txt) txt.textContent = 'PC 시뮬레이션 모드';
+        if (usbBtn) {
+          usbBtn.textContent = '🔌 USB 유선 연결';
+          usbBtn.className = 'btn btn-primary';
+        }
+      } else {
+        if (dot) dot.className = 'dot';
+        if (txt) txt.textContent = '연결 대기중';
+        if (usbBtn) {
+          usbBtn.textContent = '🔌 USB 유선 연결';
+          usbBtn.className = 'btn btn-primary';
+        }
+      }
+    }
+
     function sendSimPacket(enable) {
       lastSimSendAt = Date.now();
       const p1 = enable ? (parseInt(document.getElementById('simP1Slider').value) || 0) : 0;
       const p2 = enable ? (parseInt(document.getElementById('simP2Slider').value) || 0) : 0;
       const b1 = enable ? document.getElementById('simBlock1').checked : false;
       const b2 = enable ? document.getElementById('simBlock2').checked : false;
+      const packet = JSON.stringify({ cmd: 'set_sim', enable, p1, p2, b1, b2 });
       if (isWsOpen()) {
-        ws.send(JSON.stringify({ cmd: 'set_sim', enable, p1, p2, b1, b2 }));
+        ws.send(packet);
+      } else if (usbConnected) {
+        sendUsbPacket(packet);
       }
     }
 
     function scheduleSimSync() {
-      if (!isWsOpen()) return;
+      if (!isBoardConnected()) return;
       const now = Date.now();
       const elapsed = now - lastSimSendAt;
       if (elapsed >= 40 && !simTrailingTimer) {
@@ -1290,7 +1392,7 @@
       if (!simTrailingTimer) {
         simTrailingTimer = setTimeout(() => {
           simTrailingTimer = null;
-          if (isSimMode && isWsOpen()) {
+          if (isSimMode && isBoardConnected()) {
             sendSimPacket(true);
           }
         }, Math.max(10, 40 - elapsed));
@@ -1298,8 +1400,8 @@
     }
 
     // PC 오프라인 가상 시뮬레이션
-    function calcArccosAngle(p, ext, flx, pMax = 4095) {
-      const safeMax = Math.max(100, pMax || 4095);
+    function calcArccosAngle(p, ext, flx, pMax = 1500) {
+      const safeMax = Math.max(100, pMax || 1500);
       let u = Math.min(Math.max(p / safeMax, 0), 1);
       let acosIn = Math.min(Math.max(1.0 - 2.0 * u, -1), 1);
       let norm = Math.acos(acosIn) / Math.PI;
@@ -1311,7 +1413,7 @@
       const chk = document.getElementById('simEnableChk');
       if (chk) chk.checked = enabled;
 
-      if (isWsOpen()) {
+      if (isBoardConnected()) {
         if (simTrailingTimer) {
           clearTimeout(simTrailingTimer);
           simTrailingTimer = null;
@@ -1323,13 +1425,14 @@
           appendLog('info', '웹 가상 압력 모드를 해제하고 유선 직결 FSR 입력으로 복귀합니다.');
           sendSimPacket(false);
         }
+        updateConnectionBadge();
         renderMonitoring();
       } else if (enabled) {
-        document.getElementById('wsDot').className = 'dot sim';
-        document.getElementById('wsStatusText').textContent = 'PC 시뮬레이션 모드';
         appendLog('warn', 'PC 오프라인 가상 압력 시뮬레이션 모드가 활성화되었습니다.');
+        updateConnectionBadge();
         runOfflineSimStep();
       } else {
+        updateConnectionBadge();
         renderMonitoring();
       }
     }
@@ -1345,7 +1448,7 @@
         return;
       }
 
-      if (isWsOpen()) {
+      if (isBoardConnected()) {
         scheduleSimSync();
       } else {
         runOfflineSimStep();
@@ -1360,6 +1463,8 @@
 
       state.p1 = p1;
       state.p2 = p2;
+      state.fsrRaw1 = p1;
+      state.fsrRaw2 = p2;
       state.des1 = calcArccosAngle(p1, state.ext1, state.flx1, state.pmax1);
       state.des2 = calcArccosAngle(p2, state.ext2, state.flx2, state.pmax2);
 
@@ -1369,6 +1474,13 @@
       if (!document.getElementById('simBlock2').checked) {
         state.a2 = Math.round(state.a2 * 0.65 + state.des2 * 0.35);
       }
+
+      const simRatio1 = Math.min(1, Math.max(0, (state.a1 - state.ext1) / Math.max(1, state.flx1 - state.ext1)));
+      const simRatio2 = Math.min(1, Math.max(0, (state.a2 - state.ext2) / Math.max(1, state.flx2 - state.ext2)));
+      state.flexAdc1 = Math.round(state.fext1 + simRatio1 * (state.fflx1 - state.fext1));
+      state.flexAdc2 = Math.round(state.fext2 + simRatio2 * (state.fflx2 - state.fext2));
+      state.flexOk1 = true;
+      state.flexOk2 = true;
 
       state.dem1 = state.des1 - state.a1;
       state.dem2 = state.des2 - state.a2;
@@ -1386,11 +1498,284 @@
       renderMonitoring();
     }
 
+    // 수신 메시지 통합 처리기 (Wi-Fi WebSocket & USB 웹 시리얼 공용)
+    function handleIncomingPayload(data) {
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'log') {
+        appendLog(data.level || 'info', data.msg);
+        return;
+      }
+      if (data.type === 'config') {
+        if (data.motors !== undefined) state.motors = data.motors;
+        if (data.sim !== undefined) {
+          isSimMode = !!data.sim;
+          document.getElementById('simEnableChk').checked = isSimMode;
+        }
+        if (data.ema_alpha !== undefined) syncParamUI('ema_alpha', data.ema_alpha);
+        if (data.max_step !== undefined)  syncParamUI('max_step', data.max_step);
+        if (data.exp_k !== undefined)     syncParamUI('exp_k', data.exp_k);
+        if (data.gamma !== undefined)     syncParamUI('gamma', data.gamma);
+        if (data.stall_safe !== undefined) {
+          document.getElementById('rng_stall_safe').value = data.stall_safe;
+          document.getElementById('num_stall_safe').value = data.stall_safe;
+        }
+        if (data.stall_cut !== undefined) {
+          document.getElementById('rng_stall_cut').value = data.stall_cut;
+          document.getElementById('num_stall_cut').value = data.stall_cut;
+        }
+        if (data.stall_ms !== undefined) {
+          const sec = (data.stall_ms / 1000.0).toFixed(1);
+          document.getElementById('rng_stall_sec').value = sec;
+          document.getElementById('num_stall_sec').value = sec;
+        }
+        syncStallUI();
+        if (data.ext1 !== undefined) state.ext1 = data.ext1;
+        if (data.flx1 !== undefined) state.flx1 = data.flx1;
+        if (data.cal1 !== undefined) state.cal1 = data.cal1;
+        if (data.pcal1 !== undefined) state.pcal1 = data.pcal1;
+        if (data.zero1 !== undefined) state.zero1 = data.zero1;
+        if (data.fext1 !== undefined) state.fext1 = data.fext1;
+        if (data.fflx1 !== undefined) state.fflx1 = data.fflx1;
+        if (data.pmax1 !== undefined) syncPmaxUI(1, data.pmax1);
+        if (data.ext2 !== undefined) state.ext2 = data.ext2;
+        if (data.flx2 !== undefined) state.flx2 = data.flx2;
+        if (data.cal2 !== undefined) state.cal2 = data.cal2;
+        if (data.pcal2 !== undefined) state.pcal2 = data.pcal2;
+        if (data.zero2 !== undefined) state.zero2 = data.zero2;
+        if (data.fext2 !== undefined) state.fext2 = data.fext2;
+        if (data.fflx2 !== undefined) state.fflx2 = data.fflx2;
+        if (data.pmax2 !== undefined) syncPmaxUI(2, data.pmax2);
+        renderMonitoring();
+        return;
+      }
+
+      // 실시간 텔레메트리 수신 (가상 압력 HIL 연동 중에도 실제 서보/플렉스 상태 갱신)
+      if (data.motors !== undefined) state.motors = data.motors;
+      if (data.sim !== undefined && Date.now() - lastSimSendAt > 400) {
+        isSimMode = !!data.sim;
+        document.getElementById('simEnableChk').checked = isSimMode;
+      }
+      state.p1      = data.p ?? 0;
+      if (data.fsr_raw !== undefined) state.fsrRaw1 = data.fsr_raw;
+      if (data.flex_adc !== undefined) state.flexAdc1 = data.flex_adc;
+      if (data.flex_ok !== undefined) state.flexOk1 = !!data.flex_ok;
+      if (data.fext !== undefined) state.fext1 = data.fext;
+      if (data.fflx !== undefined) state.fflx1 = data.fflx;
+      if (data.pmax1 !== undefined) { state.pmax1 = data.pmax1; params.pmax1 = data.pmax1; }
+      if (data.pcal1 !== undefined) state.pcal1 = !!data.pcal1;
+      if (data.zero1 !== undefined) state.zero1 = data.zero1;
+      state.des1    = data.des ?? 0;
+      state.a1      = data.a ?? 0;
+      state.dem1    = data.dem ?? 0;
+      state.step1   = data.step ?? 0;
+      state.target1 = data.target ?? 0;
+      if (data.ext !== undefined) state.ext1 = data.ext;
+      if (data.flx !== undefined) state.flx1 = data.flx;
+      if (data.cal !== undefined) state.cal1 = data.cal;
+      state.stall1  = !!data.stall;
+
+      state.p2      = data.p2 ?? 0;
+      if (data.fsr_raw2 !== undefined) state.fsrRaw2 = data.fsr_raw2;
+      if (data.flex_adc2 !== undefined) state.flexAdc2 = data.flex_adc2;
+      if (data.flex_ok2 !== undefined) state.flexOk2 = !!data.flex_ok2;
+      if (data.fext2 !== undefined) state.fext2 = data.fext2;
+      if (data.fflx2 !== undefined) state.fflx2 = data.fflx2;
+      if (data.pmax2 !== undefined) { state.pmax2 = data.pmax2; params.pmax2 = data.pmax2; }
+      if (data.pcal2 !== undefined) state.pcal2 = !!data.pcal2;
+      if (data.zero2 !== undefined) state.zero2 = data.zero2;
+      state.des2    = data.des2 ?? 0;
+      state.a2      = data.a2 ?? 0;
+      state.dem2    = data.dem2 ?? 0;
+      state.step2   = data.step2 ?? 0;
+      state.pure2   = data.pure2 ?? 0;
+      state.target2 = data.target2 ?? 0;
+      if (data.ext2 !== undefined) state.ext2 = data.ext2;
+      if (data.flx2 !== undefined) state.flx2 = data.flx2;
+      if (data.cal2 !== undefined) state.cal2 = data.cal2;
+      state.stall2  = !!data.stall2;
+
+      state.paused      = !!data.paused;
+      state.calibrating = !!data.calibrating;
+      state.calibWait   = !!data.calib_wait;
+      state.calibMsg    = data.calib_msg ?? '';
+      renderMonitoring();
+    }
+
+    // USB 유선 웹 시리얼 통신 (Wi-Fi 없이 브라우저에서 직접 제어)
+    const usbEncoder = new TextEncoder();
+
+    async function sendUsbPacket(str) {
+      if (!usbWriter || !usbConnected) return;
+      try {
+        await usbWriter.write(usbEncoder.encode(str + '\n'));
+      } catch (e) {
+        appendLog('err', 'USB 시리얼 전송 오류: ' + e.message);
+        disconnectUsbSerial(true);
+      }
+    }
+
+    async function readUsbLoop(port) {
+      const decoder = new TextDecoder();
+      let buffer = '';
+      try {
+        while (port.readable && usbConnected && usbPort === port) {
+          usbReader = port.readable.getReader();
+          try {
+            while (true) {
+              const { value, done } = await usbReader.read();
+              if (done) break;
+              if (value) {
+                buffer += decoder.decode(value, { stream: true });
+                let nlIdx;
+                while ((nlIdx = buffer.indexOf('\n')) >= 0) {
+                  const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
+                  buffer = buffer.slice(nlIdx + 1);
+                  if (line.startsWith('@JSON:')) {
+                    try {
+                      handleIncomingPayload(JSON.parse(line.slice(6)));
+                    } catch (e) {}
+                  }
+                }
+              }
+            }
+          } finally {
+            try { usbReader.releaseLock(); } catch (e) {}
+            usbReader = null;
+          }
+        }
+      } catch (e) {
+        if (!usbDisconnecting && usbConnected) {
+          appendLog('err', 'USB 시리얼 수신 연결이 끊어졌습니다: ' + e.message);
+        }
+      }
+      if (!usbDisconnecting && usbConnected && usbPort === port) {
+        await disconnectUsbSerial(true);
+      }
+    }
+
+    async function openUsbPort(port) {
+      if (!port) return;
+      if (usbConnected) {
+        await disconnectUsbSerial(true);
+      }
+      await port.open({ baudRate: 115200 });
+      try {
+        await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+      } catch (e) {}
+
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
+      if (ws) {
+        try { ws.close(); } catch (e) {}
+      }
+
+      usbPort = port;
+      usbConnected = true;
+      isSimMode = false;
+      const chk = document.getElementById('simEnableChk');
+      if (chk) chk.checked = false;
+      usbWriter = port.writable ? port.writable.getWriter() : null;
+
+      updateConnectionBadge();
+      renderMonitoring();
+      appendLog('info', 'ESP32 USB 유선 시리얼(115200bps)에 연결되었습니다.');
+
+      readUsbLoop(port);
+      if (usbKeepAliveTimer) clearInterval(usbKeepAliveTimer);
+      usbKeepAliveTimer = setInterval(() => {
+        if (usbConnected) sendUsbPacket(JSON.stringify({ cmd: 'ping' }));
+      }, 2000);
+
+      setTimeout(() => {
+        if (usbConnected && usbPort === port) sendUsbPacket(JSON.stringify({ cmd: 'get_config' }));
+      }, 120);
+      setTimeout(() => {
+        if (usbConnected && usbPort === port) sendUsbPacket(JSON.stringify({ cmd: 'get_config' }));
+      }, 1800);
+    }
+
+    async function connectUsbSerial() {
+      if (!('serial' in navigator)) {
+        const msg = '현재 주소에서는 Web Serial API를 사용할 수 없습니다. 프로젝트 폴더의 open_dashboard.bat를 실행해 Chrome 또는 Edge(http://localhost:8080)에서 열어주세요.';
+        appendLog('err', msg);
+        alert(msg);
+        return;
+      }
+      try {
+        const port = await navigator.serial.requestPort();
+        await openUsbPort(port);
+      } catch (e) {
+        if (e && e.name === 'NotFoundError') return;
+        appendLog('err', 'USB 포트 열기 실패 (VS Code 시리얼 모니터 등 다른 프로그램이 포트를 사용 중인지 확인하세요): ' + e.message);
+      }
+    }
+
+    async function disconnectUsbSerial(silent = false) {
+      if (usbDisconnecting) return;
+      usbDisconnecting = true;
+      try {
+        if (usbKeepAliveTimer) {
+          clearInterval(usbKeepAliveTimer);
+          usbKeepAliveTimer = null;
+        }
+        if (simTrailingTimer) {
+          clearTimeout(simTrailingTimer);
+          simTrailingTimer = null;
+        }
+        if (usbConnected && usbWriter) {
+          try {
+            await usbWriter.write(usbEncoder.encode('{"cmd":"disconnect_usb"}\n'));
+          } catch (e) {}
+        }
+        usbConnected = false;
+        isSimMode = false;
+        const chk = document.getElementById('simEnableChk');
+        if (chk) chk.checked = false;
+
+        if (usbReader) {
+          try { await usbReader.cancel(); } catch (e) {}
+          try { usbReader.releaseLock(); } catch (e) {}
+          usbReader = null;
+        }
+        if (usbWriter) {
+          try { usbWriter.releaseLock(); } catch (e) {}
+          usbWriter = null;
+        }
+        if (usbPort) {
+          try { await usbPort.close(); } catch (e) {}
+          usbPort = null;
+        }
+        if (!silent) {
+          appendLog('warn', 'USB 유선 시리얼 연결을 해제했습니다.');
+        }
+        updateConnectionBadge();
+        renderMonitoring();
+      } finally {
+        usbDisconnecting = false;
+      }
+    }
+
+    function toggleUsbSerial() {
+      if (usbConnected) {
+        disconnectUsbSerial(false);
+      } else {
+        connectUsbSerial();
+      }
+    }
+
     // WebSocket 연결
+    function isLocalDashboardOrigin() {
+      const h = window.location.hostname;
+      return (window.location.protocol === 'file:' || !h || h === 'localhost' || h === '127.0.0.1');
+    }
+
     function connectWs() {
-      if (window.location.protocol === 'file:' || window.location.hostname === '') {
+      if (usbConnected) return;
+      if (isLocalDashboardOrigin()) {
         toggleSimMode(true);
-        document.getElementById('simEnableChk').checked = true;
+        appendLog('info', 'Wi-Fi 없이 로컬 대시보드로 실행 중입니다. 상단 [🔌 USB 유선 연결] 버튼을 눌러 보드에 직접 연결하세요.');
         return;
       }
 
@@ -1401,8 +1786,7 @@
         wsConnected = true;
         isSimMode = false;
         document.getElementById('simEnableChk').checked = false;
-        document.getElementById('wsDot').className = 'dot online';
-        document.getElementById('wsStatusText').textContent = 'ESP32 실시간 연결됨';
+        updateConnectionBadge();
         appendLog('info', `ESP32 웹소켓 서버(ws://${host}/ws)에 연결되었습니다.`);
         sendCmd('get_config');
       };
@@ -1418,101 +1802,17 @@
           isSimMode = false;
           document.getElementById('simEnableChk').checked = false;
         }
+        if (usbConnected) return;
         if (wasConnected || !isSimMode) {
-          document.getElementById('wsDot').className = 'dot';
-          document.getElementById('wsStatusText').textContent = '연결 끊김 (재연결 대기)';
+          updateConnectionBadge();
           appendLog('err', '웹소켓 연결이 끊어졌습니다. 1.5초 후 재연결을 시도합니다...');
         }
-        setTimeout(connectWs, 1500);
+        wsReconnectTimer = setTimeout(connectWs, 1500);
       };
 
       ws.onmessage = (evt) => {
         try {
-          const data = JSON.parse(evt.data);
-          if (data.type === 'log') {
-            appendLog(data.level || 'info', data.msg);
-            return;
-          }
-          if (data.type === 'config') {
-            if (data.motors !== undefined) state.motors = data.motors;
-            if (data.sim !== undefined) {
-              isSimMode = !!data.sim;
-              document.getElementById('simEnableChk').checked = isSimMode;
-            }
-            if (data.ema_alpha !== undefined) syncParamUI('ema_alpha', data.ema_alpha);
-            if (data.max_step !== undefined)  syncParamUI('max_step', data.max_step);
-            if (data.exp_k !== undefined)     syncParamUI('exp_k', data.exp_k);
-            if (data.gamma !== undefined)     syncParamUI('gamma', data.gamma);
-            if (data.stall_safe !== undefined) {
-              document.getElementById('rng_stall_safe').value = data.stall_safe;
-              document.getElementById('num_stall_safe').value = data.stall_safe;
-            }
-            if (data.stall_cut !== undefined) {
-              document.getElementById('rng_stall_cut').value = data.stall_cut;
-              document.getElementById('num_stall_cut').value = data.stall_cut;
-            }
-            if (data.stall_ms !== undefined) {
-              const sec = (data.stall_ms / 1000.0).toFixed(1);
-              document.getElementById('rng_stall_sec').value = sec;
-              document.getElementById('num_stall_sec').value = sec;
-            }
-            syncStallUI();
-            if (data.ext1 !== undefined) state.ext1 = data.ext1;
-            if (data.flx1 !== undefined) state.flx1 = data.flx1;
-            if (data.cal1 !== undefined) state.cal1 = data.cal1;
-            if (data.pcal1 !== undefined) state.pcal1 = data.pcal1;
-            if (data.zero1 !== undefined) state.zero1 = data.zero1;
-            if (data.pmax1 !== undefined) syncPmaxUI(1, data.pmax1);
-            if (data.ext2 !== undefined) state.ext2 = data.ext2;
-            if (data.flx2 !== undefined) state.flx2 = data.flx2;
-            if (data.cal2 !== undefined) state.cal2 = data.cal2;
-            if (data.pcal2 !== undefined) state.pcal2 = data.pcal2;
-            if (data.zero2 !== undefined) state.zero2 = data.zero2;
-            if (data.pmax2 !== undefined) syncPmaxUI(2, data.pmax2);
-            renderMonitoring();
-            return;
-          }
-
-          // 실시간 텔레메트리 수신 (가상 압력 HIL 연동 중에도 실제 서보/플렉스 상태 갱신)
-          if (data.motors !== undefined) state.motors = data.motors;
-          if (data.sim !== undefined && Date.now() - lastSimSendAt > 400) {
-            isSimMode = !!data.sim;
-            document.getElementById('simEnableChk').checked = isSimMode;
-          }
-          state.p1      = data.p ?? 0;
-          if (data.pmax1 !== undefined) { state.pmax1 = data.pmax1; params.pmax1 = data.pmax1; }
-          if (data.pcal1 !== undefined) state.pcal1 = !!data.pcal1;
-          if (data.zero1 !== undefined) state.zero1 = data.zero1;
-          state.des1    = data.des ?? 0;
-          state.a1      = data.a ?? 0;
-          state.dem1    = data.dem ?? 0;
-          state.step1   = data.step ?? 0;
-          state.target1 = data.target ?? 0;
-          if (data.ext !== undefined) state.ext1 = data.ext;
-          if (data.flx !== undefined) state.flx1 = data.flx;
-          if (data.cal !== undefined) state.cal1 = data.cal;
-          state.stall1  = !!data.stall;
-
-          state.p2      = data.p2 ?? 0;
-          if (data.pmax2 !== undefined) { state.pmax2 = data.pmax2; params.pmax2 = data.pmax2; }
-          if (data.pcal2 !== undefined) state.pcal2 = !!data.pcal2;
-          if (data.zero2 !== undefined) state.zero2 = data.zero2;
-          state.des2    = data.des2 ?? 0;
-          state.a2      = data.a2 ?? 0;
-          state.dem2    = data.dem2 ?? 0;
-          state.step2   = data.step2 ?? 0;
-          state.pure2   = data.pure2 ?? 0;
-          state.target2 = data.target2 ?? 0;
-          if (data.ext2 !== undefined) state.ext2 = data.ext2;
-          if (data.flx2 !== undefined) state.flx2 = data.flx2;
-          if (data.cal2 !== undefined) state.cal2 = data.cal2;
-          state.stall2  = !!data.stall2;
-
-          state.paused      = !!data.paused;
-          state.calibrating = !!data.calibrating;
-          state.calibWait   = !!data.calib_wait;
-          state.calibMsg    = data.calib_msg ?? '';
-          renderMonitoring();
+          handleIncomingPayload(JSON.parse(evt.data));
         } catch (e) {}
       };
     }
@@ -1520,9 +1820,25 @@
     window.addEventListener('load', () => {
       appendLog('info', '여섯 번째 손가락 통합 대시보드가 시작되었습니다.');
       drawExpCurve();
+      updateConnectionBadge();
       renderMonitoring();
       connectWs();
+      if ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') && 'serial' in navigator) {
+        navigator.serial.getPorts().then((ports) => {
+          if (ports.length === 1 && !usbConnected) {
+            openUsbPort(ports[0]).catch(() => {});
+          }
+        }).catch(() => {});
+      }
     });
+
+    if ('serial' in navigator) {
+      navigator.serial.addEventListener('disconnect', (evt) => {
+        if (usbPort && evt.target === usbPort) {
+          disconnectUsbSerial(false);
+        }
+      });
+    }
   </script>
 </body>
 </html>

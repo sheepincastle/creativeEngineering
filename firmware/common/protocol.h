@@ -10,7 +10,7 @@
 // - 2: 듀얼 모터 모드 (1번 모터: 바깥쪽 1·2번 마디, 2번 모터: 손날 쪽 3번 마디)
 // - 1: 단일 모터 모드 (시간 부족 등으로 원래 계획으로 롤백 시 이 값만 1로 변경)
 #ifndef NUM_MOTORS
-#define NUM_MOTORS 1
+#define NUM_MOTORS 2
 #endif
 
 // 모터 인덱스 정의
@@ -31,7 +31,8 @@ typedef struct {
   uint8_t stall_safe_demand;   // 5-B. 과부하 시 강제 제한할 정규화 안전 유지
                                // 요구치 (양방향, 기본값: 140도)
   uint32_t stall_protect_ms; // 5-C. 과부하 지속 허용 제한 시간 (기본값: 5000ms)
-  uint16_t fsr_max_pressure[NUM_MOTORS];  // 6. 사용자별 최대 압력 실측 상한 (영점 차감 후, 기본값: 4095)
+  uint16_t fsr_max_pressure[NUM_MOTORS]; // 6. 사용자별 최대 압력 실측 상한
+                                         // (영점 차감 후, 기본값: 1500)
   uint8_t extend_limit_angle[NUM_MOTORS]; // 각 모터별 플렉스 센서로 찾은 신전
                                           // 한계각 (기본값: 0도)
   uint8_t flex_limit_angle[NUM_MOTORS];   // 각 모터별 플렉스 센서로 찾은 굴곡
