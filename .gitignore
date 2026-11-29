@@ -46,3 +46,7 @@ pnpm-debug.log*
 logs/
 *.log
 tmp/
+
+# === Python Tools Cache ===
+__pycache__/
+*.py[cod]

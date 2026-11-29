@@ -31,12 +31,9 @@ typedef struct {
   uint8_t stall_safe_demand;   // 5-B. 과부하 시 강제 제한할 정규화 안전 유지
                                // 요구치 (양방향, 기본값: 140도)
   uint32_t stall_protect_ms; // 5-C. 과부하 지속 허용 제한 시간 (기본값: 5000ms)
-  uint16_t fsr_max_pressure[NUM_MOTORS]; // 6. 사용자별 최대 압력 실측 상한
-                                         // (영점 차감 후, 기본값: 1500)
-  uint8_t extend_limit_angle[NUM_MOTORS]; // 각 모터별 플렉스 센서로 찾은 신전
-                                          // 한계각 (기본값: 0도)
-  uint8_t flex_limit_angle[NUM_MOTORS];   // 각 모터별 플렉스 센서로 찾은 굴곡
-                                          // 한계각 (기본값: 180도)
+  uint16_t fsr_max_pressure[NUM_MOTORS]; // 6. 1:1:1 LUT FSR 캘리브레이션에서 실측된 최대 압력 상한
+  uint8_t extend_limit_angle[NUM_MOTORS]; // 각 모터의 신전 기준각 (0°)
+  uint8_t flex_limit_angle[NUM_MOTORS];   // 각 모터별 0.5초/1° 양방향 플렉스 스윕으로 찾은 최대 한계각
 } DeviceConfig;
 
 #endif // SIXTH_FINGER_PROTOCOL_H

@@ -1,169 +1,130 @@
 /**
  * @file lut_calibrator.h
- * @brief 가변 단계(flexLimit - extendLimit + 1) 비선형 보정 룩업 테이블(LUT) 관리 및
- *        플렉스 센서(2.2인치, 20kΩ 분배회로) 기반 양끝 한계 탐색 / 선형 역매핑 보정 엔진 (다중 모터/센서 채널 지원)
+ * @brief 양방향(0->180° / 180->0°) 와이어 유격 보상 플렉스-서보-FSR 1:1:1 LUT 엔진
+ * @details 1. 아크코사인(arccos) 기본 LUT를 완전히 제거하고 반드시 캘리브레이션 완료 후 구동
+ *          2. 0.5초당 1도씩 0°->180°(한계각) 상승 스윕 및 한계각->0° 하강 스윕으로 양방향 플렉스 프로파일 수집
+ *          3. 실제 손가락 각도 정규화 비율을 t_0에 곱해 FSR 1:1:1 LUT 구축 (과도 감소 시 재측정, 미세 감소 스파이크 평균 대체)
+ *          4. NVS에 양방향 1:1:1 LUT 즉시 영구 저장 및 로드
  */
 
 #ifndef LUT_CALIBRATOR_H
 #define LUT_CALIBRATOR_H
 
 #include <Arduino.h>
-#include <Preferences.h>
 #include <ESP32Servo.h>
+#include <Preferences.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
-#define MAX_LUT_SIZE 181            // 서보모터 최대 가동 범위(0°~180°)를 수용하는 배열 최대 크기
+#define MAX_LUT_SIZE 181           // 서보모터 최대 가동 범위(0°~180°)
+#define LUT_NVS_VERSION 3          // 양방향 1:1:1 LUT 스키마 버전 (0.1 ADC 단위 정밀 프로파일)
 #define MAX_ADC_VAL 4095.0f
-#define LEGACY_PRESSURE_LUT_SIZE 33 // 구형 NVS 33점 압력곡선 호환 마이그레이션용 크기
-#define DEFAULT_PRESSURE_MAX 1500   // 기본 FSR 유효 최대 압력 상한 (영점 보정 후 기본 최대 ADC 1500)
-#define MIN_VALID_PRESSURE_MAX 100  // 사용자 최대 압력 캘리브레이션 최소 유효값
-#define DEFAULT_FLEX_PIN 35     // 기본 플렉스 센서 핀 (1번 플렉스 센서: GPIO 35)
+#define DEFAULT_PRESSURE_MAX 1500
+#define MIN_VALID_PRESSURE_MAX 60  // FSR 캘리브레이션 최소 유효 최대치
+#define DEFAULT_FLEX_PIN 35
 
-// 한계점 탐색 시 누적 변화량 기반 기구적 끝점 도달 판정 상수
-// (2.2인치 플렉스 + 20kΩ 풀다운 실측 변화폭 ~450~466 ADC 기준, 1°당 약 2.5 ADC 변화 -> 15 ADC 이상 변화 시 정상 이동으로 판정)
-#define FLEX_MOVE_MIN_DELTA 15  // 기준점 대비 이 값 이상 ADC가 변하면 손가락이 계속 움직이는 것으로 판정
-#define LIMIT_STALL_STEPS 12    // 서보가 12° 이상 회전하는 동안 누적 ADC 변화가 없으면 기구적 한계 도달로 확정
+// 한계점 탐색 및 소형 혼/와이어 유격 환경 정밀 판정 상수 (0.1 ADC = 1 deci-ADC)
+#define MIN_TOTAL_FLEX_SPAN_DECI 15   // 최소 유효 전체 변화폭: 1.5 ADC (15 deci-ADC)
+#define EARLY_STOP_MIN_SPAN_DECI 600  // 조기 종료를 허용할 최소 누적 변화폭: 60.0 ADC (충분히 큰 가동폭에서만 조기 정지 허용)
+#define EARLY_STOP_WINDOW_DEG 20      // 연속 20°(10초) 동안 변화가 1.5 ADC 미만일 때만 조기 한계 도달로 판정
+#define EARLY_STOP_FLAT_DECI 15       // 조기 종료 정체 판정 허용 폭: 1.5 ADC
+#define RELIABLE_STALL_SPAN_ADC 25    // 런타임 플렉스 기반 과부하(Stall) 감지를 활성화할 최소 순수 ADC 변화폭
 
-// 한계점 탐색 스윕 속도 상수 (30ms당 1° 탐색)
-#define CALIB_SWEEP_STEP_MS     30   // 1° 스윕당 대기 시간 (ms)
-#define CALIB_INITIAL_SETTLE_MS 500  // 시작 중앙각(90°) 이동 후 정착 대기 시간 (ms)
-#define CALIB_LIMIT_SETTLE_MS   300  // 신전 한계각 정착 대기 시간 (ms)
+// 한계점 탐색 스윕 속도 상수 (0.5초당 1° 탐색)
+#define CALIB_SWEEP_STEP_MS 500
+#define CALIB_START_SETTLE_MS 500
 
-// 20kΩ 풀다운 분배회로 기준 플렉스 센서 정상 연결 ADC 유효 범위 (단선 < 50, 쇼트 > 4000)
+// 20kΩ 풀다운 분배회로 기준 플렉스 센서 정상 연결 ADC 유효 범위
 #define FLEX_ADC_MIN_VALID 50
 #define FLEX_ADC_MAX_VALID 4000
 
-// 2.2인치 플렉스 센서 + 20kΩ 풀다운 실측 기본 ADC (채널별 개체차 반영)
-#define DEFAULT_FLEX1_ADC_EXTEND 880
-#define DEFAULT_FLEX1_ADC_FLEX   414
-#define DEFAULT_FLEX2_ADC_EXTEND 890
-#define DEFAULT_FLEX2_ADC_FLEX   440
+// FSR 리스트 검증 상수 (최대치 대비 15% 초과 감소 시 과도한 감소로 판정 -> 재측정)
+#define FSR_EXCESSIVE_DROP_RATIO 0.15f
 
 class LutCalibrator {
 public:
-    uint8_t  flexSensorPin;          // 할당된 플렉스 센서 ADC1 핀 번호 (예: 35, 34)
-    uint8_t  motorId;                // 모터 식별 번호 (1: 1·2번 마디용, 2: 3번 마디용)
-    char     nvsPrefix[6];           // NVS 키 충돌 방지용 접두사 (예: "m1_", "m2_")
+    uint8_t flexSensorPin;
+    uint8_t motorId;
+    char nvsPrefix[6];
 
-    uint8_t  angleLut[MAX_LUT_SIZE]; // 각 단계에 대응하는 서보 목표 각도 (extendLimit ~ flexLimit)
-    uint16_t lutSteps;               // 실제 활성화된 LUT 단계 수 = (flexLimitAngle - extendLimitAngle + 1)
-    bool     isCalibrated;           // 플렉스 센서 실측 캘리브레이션 완료 여부
+    // 가동 범위 (항상 0° ~ flexLimitAngle)
+    uint8_t extendLimitAngle;
+    uint8_t flexLimitAngle;
+    uint16_t lutSteps; // flexLimitAngle + 1
 
-    // 플렉스 센서 양끝단 ADC 값, 서보 한계 각도 및 사용자 압력 선형화 곡선
-    uint16_t flexAdcExtend;     // 신전 한계각에서의 플렉스 센서 ADC 값
-    uint16_t flexAdcFlex;       // 굴곡 한계각에서의 플렉스 센서 ADC 값
-    uint8_t  extendLimitAngle;  // 1단계에서 찾은 실제 신전 한계각 (기본 0도)
-    uint8_t  flexLimitAngle;    // 1단계에서 찾은 실제 굴곡 한계각 (기본 180도)
-    uint16_t pressureMax;       // 사용자별 FSR 최대 압력 실측값 (0 ~ pressureMax 구간을 LUT 전체에 매핑)
-    uint16_t pressureCurve[MAX_LUT_SIZE];      // 서보 LUT(lutSteps)와 동일 크기의 실측 FSR 압력 선형화 커브
-    uint16_t pressureLutSteps;                 // pressureCurve의 활성 단계 수 (항상 lutSteps와 동기화)
-    bool     isPressureCalibrated;             // 5초 연속 램프 압력 곡선 보정 완료 여부
-    uint16_t flexLut[MAX_LUT_SIZE];            // 서보 LUT(lutSteps)와 동일 크기의 플렉스 기준 ADC 테이블
-    bool     hasFlexBase;                      // 플렉스 기본상태(0°) 기준점 실측/저장 여부
-    uint16_t flexProfileAdc[MAX_LUT_SIZE];     // 한계각 탐색 시 서보 각도별 실측 플렉스 ADC 프로파일
-    bool     hasFlexProfile;                   // 각도별 실측 플렉스 프로파일 보유 여부
+    // 캘리브레이션 완료 플래그
+    bool hasFlexZero;
+    bool isCalibrated;         // 0->max->0 모터 한계 탐색 및 실제 각도 LUT 완료
+    bool isPressureCalibrated; // FSR 1:1:1 LUT 완료
+
+    // 플렉스 센서 기준점
+    uint16_t flexZeroAdc;   // 0° 영점 저장 시 측정된 ADC
+    uint16_t flexAdcExtend; // 0° 실측 ADC
+    uint16_t flexAdcFlex;   // 최대각도 실측 ADC
+
+    // 양방향 서보각(0..flexLimitAngle) <-> 플렉스(0.1 ADC) <-> 실제 손가락 각도(0.1° 단위) <-> FSR(1:1:1)
+    uint16_t flexProfileUp[MAX_LUT_SIZE];   // 0° -> max 갈 때 서보 각도별 플렉스 (0.1 ADC = 0..40950)
+    uint16_t flexProfileDown[MAX_LUT_SIZE]; // max -> 0° 갈 때 서보 각도별 플렉스 (0.1 ADC = 0..40950)
+    uint16_t actualAngleUp[MAX_LUT_SIZE];   // 0° -> max 실제 손가락 각도 (0.1° 단위, 0~1800)
+    uint16_t actualAngleDown[MAX_LUT_SIZE]; // max -> 0° 실제 손가락 각도 (0.1° 단위, 0~1800)
+    uint16_t fsrLutUp[MAX_LUT_SIZE];        // 0° -> max 1:1:1 매칭 FSR 값
+    uint16_t fsrLutDown[MAX_LUT_SIZE];      // max -> 0° 1:1:1 매칭 FSR 값
+
+    uint16_t pressureMax;
 
     LutCalibrator(uint8_t pin = DEFAULT_FLEX_PIN, const char *prefix = "m1_", uint8_t id = 1)
         : flexSensorPin(pin),
           motorId(id),
-          lutSteps(181),
-          isCalibrated(false),
-          flexAdcExtend((id == 2) ? DEFAULT_FLEX2_ADC_EXTEND : DEFAULT_FLEX1_ADC_EXTEND),
-          flexAdcFlex((id == 2) ? DEFAULT_FLEX2_ADC_FLEX : DEFAULT_FLEX1_ADC_FLEX),
           extendLimitAngle(0),
-          flexLimitAngle(180),
-          pressureMax(DEFAULT_PRESSURE_MAX),
-          pressureLutSteps(181),
+          flexLimitAngle(0),
+          lutSteps(0),
+          hasFlexZero(false),
+          isCalibrated(false),
           isPressureCalibrated(false),
-          hasFlexBase(false),
-          hasFlexProfile(false) {
+          flexZeroAdc(0),
+          flexAdcExtend(0),
+          flexAdcFlex(0),
+          pressureMax(DEFAULT_PRESSURE_MAX) {
         snprintf(nvsPrefix, sizeof(nvsPrefix), "%s", prefix);
-        for (int i = 0; i < MAX_LUT_SIZE; i++) {
-            flexProfileAdc[i] = 0;
-            flexLut[i] = 0;
-        }
-        resetPressureCurve();
-        generateArccosLut(true);
+        clearAllData();
     }
 
-    /**
-     * @brief 압력 선형화 곡선을 서보 LUT(lutSteps) 크기의 기본 선형(0 ~ DEFAULT_PRESSURE_MAX) 상태로 초기화
-     */
-    void resetPressureCurve() {
+    void clearAllData() {
+        extendLimitAngle = 0;
+        flexLimitAngle = 0;
+        lutSteps = 0;
+        isCalibrated = false;
         isPressureCalibrated = false;
+        flexAdcExtend = 0;
+        flexAdcFlex = 0;
         pressureMax = DEFAULT_PRESSURE_MAX;
-        pressureLutSteps = (lutSteps >= 2 && lutSteps <= MAX_LUT_SIZE) ? lutSteps : MAX_LUT_SIZE;
-        for (uint16_t i = 0; i < pressureLutSteps; i++) {
-            pressureCurve[i] = (uint16_t)round(((float)i / (float)(pressureLutSteps - 1)) * (float)DEFAULT_PRESSURE_MAX);
+        for (int i = 0; i < MAX_LUT_SIZE; i++) {
+            flexProfileUp[i] = 0;
+            flexProfileDown[i] = 0;
+            actualAngleUp[i] = 0;
+            actualAngleDown[i] = 0;
+            fsrLutUp[i] = 0;
+            fsrLutDown[i] = 0;
         }
     }
 
-    /**
-     * @brief 사용자 맞춤형 FSR 최대 압력 상한 설정 (MIN_VALID_PRESSURE_MAX ~ 4095)
-     */
-    void setPressureMax(uint16_t maxP) {
-        pressureMax = (uint16_t)constrain((int)maxP, MIN_VALID_PRESSURE_MAX, 4095);
+    bool isFullyReady() const {
+        return isCalibrated && isPressureCalibrated && lutSteps >= 2;
     }
 
-    uint16_t getDefaultFlexAdcExtend() const {
-        return (motorId == 2) ? DEFAULT_FLEX2_ADC_EXTEND : DEFAULT_FLEX1_ADC_EXTEND;
+    void configure(uint8_t pin, const char *prefix, uint8_t id) {
+        flexSensorPin = pin;
+        motorId = id;
+        snprintf(nvsPrefix, sizeof(nvsPrefix), "%s", prefix);
     }
 
-    uint16_t getDefaultFlexAdcFlex() const {
-        return (motorId == 2) ? DEFAULT_FLEX2_ADC_FLEX : DEFAULT_FLEX1_ADC_FLEX;
-    }
-
-    /**
-     * @brief ADC 원시값을 ESP32 3.3V 기준 전압(V)으로 변환
-     */
     static float adcToVoltage(uint16_t adc) {
         return ((float)adc / MAX_ADC_VAL) * 3.3f;
     }
 
     /**
-     * @brief 채널별 플렉스 센서 핀 번호 및 NVS 키 접두사 설정
-     */
-    void configure(uint8_t pin, const char *prefix, uint8_t id) {
-        flexSensorPin = pin;
-        motorId = id;
-        snprintf(nvsPrefix, sizeof(nvsPrefix), "%s", prefix);
-        if (!isCalibrated && !hasFlexBase) {
-            flexAdcExtend = getDefaultFlexAdcExtend();
-            flexAdcFlex = getDefaultFlexAdcFlex();
-            rebuildFlexLut();
-        }
-    }
-
-    /**
-     * @brief 플렉스 센서 ADC 평균 읽기 (노이즈 억제용 16회 평균)
-     */
-    uint16_t readFlexAdc() {
-        uint32_t sum = 0;
-        for (int i = 0; i < 16; i++) {
-            sum += analogRead(flexSensorPin);
-        }
-        return (uint16_t)(sum / 16);
-    }
-
-    /**
-     * @brief 플렉스 센서 하드웨어 연결 및 기준 ADC 유효성 확인
-     * @details 보정 여부(isCalibrated)와 분리하여, arccos 기본 LUT 상태에서도
-     *          센서가 정상 연결되어 있으면 폐루프 각도 피드백이 유지되도록 판별함.
-     */
-    bool isFlexSensorValid(uint16_t adc) const {
-        return (adc >= FLEX_ADC_MIN_VALID && adc <= FLEX_ADC_MAX_VALID &&
-                abs((int)flexAdcExtend - (int)flexAdcFlex) >= 30);
-    }
-
-    bool isFlexSensorValid() {
-        return isFlexSensorValid(readFlexAdc());
-    }
-
-    /**
-     * @brief 20kΩ 풀다운 전압 분배 회로의 플렉스 ADC 값을 저항 비례값(R_flex / R_pull)으로 역산
-     * @details V_adc = Vcc * R_pull / (R_flex + R_pull) -> R_flex / R_pull = (4095 / ADC) - 1
-     *          분배 회로의 반비례 비선형 왜곡을 제거해 굽힘 각도에 가까운 선형 척도로 변환함
+     * @brief 20kΩ 풀다운 전압 분배 회로의 플렉스 ADC(또는 0.1 ADC) 값을 저항비(R_flex / R_pull)로 변환
      */
     static float adcToFlexResistanceRatio(uint16_t adc) {
         float safeAdc = (adc < FLEX_ADC_MIN_VALID) ? (float)FLEX_ADC_MIN_VALID : (float)adc;
@@ -171,271 +132,71 @@ public:
         return (MAX_ADC_VAL / safeAdc) - 1.0f;
     }
 
-    /**
-     * @brief 서보 LUT(lutSteps)와 동일 크기의 플렉스 기준 테이블(flexLut) 재구축
-     */
-    void rebuildFlexLut() {
-        lutSteps = (uint16_t)constrain((int)flexLimitAngle - (int)extendLimitAngle + 1, 2, MAX_LUT_SIZE);
-        if (hasFlexProfile && isCalibrated) {
-            for (uint16_t i = 0; i < lutSteps; i++) {
-                flexLut[i] = flexProfileAdc[extendLimitAngle + i];
-            }
-            return;
-        }
-
-        float rExt = adcToFlexResistanceRatio(flexAdcExtend);
-        float rFlx = adcToFlexResistanceRatio(flexAdcFlex);
-        bool adcDec = (flexAdcFlex <= flexAdcExtend);
-        for (uint16_t i = 0; i < lutSteps; i++) {
-            float u = (float)i / (float)(lutSteps - 1);
-            float targetR = rExt + u * (rFlx - rExt);
-            int adcVal = (int)round(MAX_ADC_VAL / (targetR + 1.0f));
-            flexLut[i] = (uint16_t)constrain(adcVal, FLEX_ADC_MIN_VALID, FLEX_ADC_MAX_VALID);
-        }
-        flexLut[0] = (uint16_t)constrain((int)flexAdcExtend, FLEX_ADC_MIN_VALID, FLEX_ADC_MAX_VALID);
-        flexLut[lutSteps - 1] = (uint16_t)constrain((int)flexAdcFlex, FLEX_ADC_MIN_VALID, FLEX_ADC_MAX_VALID);
-        for (uint16_t i = 1; i < lutSteps; i++) {
-            if (adcDec) {
-                if (flexLut[i] > flexLut[i - 1]) flexLut[i] = flexLut[i - 1];
-            } else {
-                if (flexLut[i] < flexLut[i - 1]) flexLut[i] = flexLut[i - 1];
-            }
-        }
+    static float deciAdcToFlexResistanceRatio(uint16_t deciAdc) {
+        float adc = constrain((float)deciAdc / 10.0f, (float)FLEX_ADC_MIN_VALID, 4094.0f);
+        return (MAX_ADC_VAL / adc) - 1.0f;
     }
 
     /**
-     * @brief 압력 선형화 곡선(pressureCurve)의 단계 수를 서보 LUT 크기(newSteps = lutSteps)로 리샘플링 동기화
+     * @brief 플렉스 센서 사분위 절사 평균(Interquartile Trimmed Mean) 0.1 ADC 정밀 읽기
+     * @details 스파이크 노이즈(상·하위 25%)를 제거해 소형 서보혼·유격 환경의 미세 변화도 포착
      */
-    void resamplePressureCurve(uint16_t newSteps) {
-        newSteps = (uint16_t)constrain((int)newSteps, 2, MAX_LUT_SIZE);
-        if (pressureLutSteps == newSteps) return;
+    uint16_t readFlexDeciAdc(int samples = 64) const {
+        if (samples < 16) samples = 16;
+        if (samples > 128) samples = 128;
 
-        if (!isPressureCalibrated || pressureLutSteps < 2) {
-            for (uint16_t j = 0; j < newSteps; j++) {
-                pressureCurve[j] = (uint16_t)round(((float)j / (float)(newSteps - 1)) * (float)pressureMax);
-            }
-            pressureLutSteps = newSteps;
-            return;
+        uint16_t buf[128];
+        for (int i = 0; i < samples; i++) {
+            buf[i] = (uint16_t)analogRead(flexSensorPin);
         }
-
-        uint16_t tmp[MAX_LUT_SIZE];
-        uint16_t oldSteps = pressureLutSteps;
-        uint16_t peakVal = pressureCurve[oldSteps - 1];
-        for (uint16_t j = 0; j < newSteps; j++) {
-            if (j == 0) {
-                tmp[j] = 0;
-            } else if (j == newSteps - 1) {
-                tmp[j] = peakVal;
-            } else {
-                float pos = ((float)j / (float)(newSteps - 1)) * (float)(oldSteps - 1);
-                int lo = (int)floorf(pos);
-                int hi = min((int)oldSteps - 1, lo + 1);
-                float frac = pos - (float)lo;
-                float val = (1.0f - frac) * (float)pressureCurve[lo] + frac * (float)pressureCurve[hi];
-                tmp[j] = (uint16_t)constrain((int)round(val), 0, 4095);
+        // 소규모 배열 삽입 정렬 (128개 이하에서 O(N^2)도 50us 미만)
+        for (int i = 1; i < samples; i++) {
+            uint16_t key = buf[i];
+            int j = i - 1;
+            while (j >= 0 && buf[j] > key) {
+                buf[j + 1] = buf[j];
+                j--;
             }
+            buf[j + 1] = key;
         }
-        for (uint16_t j = 0; j < newSteps; j++) {
-            pressureCurve[j] = tmp[j];
-            if (j > 0 && pressureCurve[j] < pressureCurve[j - 1]) {
-                pressureCurve[j] = pressureCurve[j - 1];
-            }
+        int trim = samples / 4;
+        uint32_t sum = 0;
+        uint32_t midCount = (uint32_t)(samples - 2 * trim);
+        for (int i = trim; i < samples - trim; i++) {
+            sum += buf[i];
         }
-        pressureCurve[newSteps - 1] = peakVal;
-        pressureLutSteps = newSteps;
+        return (uint16_t)((sum * 10U + (midCount / 2U)) / midCount);
     }
 
     /**
-     * @brief 실측 flexProfileAdc로부터 lutSteps 크기의 angleLut 재계산
+     * @brief 플렉스 센서 정수 ADC 읽기 (절사 평균 기반 0~4095)
      */
-    void rebuildAngleLutFromProfile() {
-        lutSteps = (uint16_t)constrain((int)flexLimitAngle - (int)extendLimitAngle + 1, 2, MAX_LUT_SIZE);
-        float rExt = adcToFlexResistanceRatio(flexAdcExtend);
-        float rFlx = adcToFlexResistanceRatio(flexAdcFlex);
-        bool rIncreasing = (rFlx >= rExt);
-
-        for (uint16_t i = 0; i < lutSteps; i++) {
-            if (i == 0) {
-                angleLut[i] = extendLimitAngle;
-                continue;
-            }
-            if (i == lutSteps - 1) {
-                angleLut[i] = flexLimitAngle;
-                continue;
-            }
-            float targetRatio = (float)i / (float)(lutSteps - 1);
-            float targetR = rExt + targetRatio * (rFlx - rExt);
-
-            uint8_t bestServoAngle = flexLimitAngle;
-            for (int a = extendLimitAngle + 1; a <= flexLimitAngle; a++) {
-                float rPrev = adcToFlexResistanceRatio(flexProfileAdc[a - 1]);
-                float rNow = adcToFlexResistanceRatio(flexProfileAdc[a]);
-                if (rIncreasing ? (rNow >= targetR) : (rNow <= targetR)) {
-                    if (fabsf(rNow - rPrev) < 1e-5f) {
-                        bestServoAngle = (uint8_t)a;
-                    } else {
-                        float frac = constrain((targetR - rPrev) / (rNow - rPrev), 0.0f, 1.0f);
-                        bestServoAngle = (uint8_t)constrain((int)round((float)(a - 1) + frac),
-                                                            extendLimitAngle, flexLimitAngle);
-                    }
-                    break;
-                }
-            }
-            angleLut[i] = bestServoAngle;
-        }
+    uint16_t readFlexAdc() const {
+        return (uint16_t)((readFlexDeciAdc(32) + 5U) / 10U);
     }
 
-    /**
-     * @brief 플렉스 센서 기본상태(0°) 전압/ADC 기준점 업데이트 및 LUT 재정렬
-     */
-    bool updateFlexBaseline(uint16_t measuredBaseAdc) {
-        if (measuredBaseAdc < FLEX_ADC_MIN_VALID || measuredBaseAdc > FLEX_ADC_MAX_VALID) {
-            return false;
-        }
+    bool isFlexSensorValid(uint16_t adc) const {
+        return (adc >= FLEX_ADC_MIN_VALID && adc <= FLEX_ADC_MAX_VALID);
+    }
+
+    bool hasReliableStallFeedback() const {
+        return isCalibrated && (abs((int)flexAdcFlex - (int)flexAdcExtend) >= RELIABLE_STALL_SPAN_ADC);
+    }
+
+    void setFlexZero(uint16_t adc) {
+        flexZeroAdc = adc;
+        hasFlexZero = isFlexSensorValid(adc);
         if (!isCalibrated) {
-            if ((int)measuredBaseAdc < (int)flexAdcFlex + 80) {
-                return false;
-            }
-        } else {
-            bool adcDec = (flexAdcFlex <= flexAdcExtend);
-            if (adcDec ? ((int)measuredBaseAdc < (int)flexAdcFlex + 60)
-                       : ((int)flexAdcFlex < (int)measuredBaseAdc + 60)) {
-                return false;
-            }
+            flexAdcExtend = adc;
         }
+    }
 
-        if (hasFlexProfile && isCalibrated && (flexLimitAngle > extendLimitAngle)) {
-            bool adcDecreasing = (flexAdcFlex <= measuredBaseAdc);
-            int delta = (int)measuredBaseAdc - (int)flexProfileAdc[extendLimitAngle];
-            for (int a = extendLimitAngle; a <= flexLimitAngle; a++) {
-                float t = (float)(a - extendLimitAngle) / (float)(flexLimitAngle - extendLimitAngle);
-                int v = (int)round((float)flexProfileAdc[a] + (1.0f - t) * (float)delta);
-                flexProfileAdc[a] = (uint16_t)constrain(v, FLEX_ADC_MIN_VALID, FLEX_ADC_MAX_VALID);
-            }
-            flexProfileAdc[extendLimitAngle] = measuredBaseAdc;
-            flexProfileAdc[flexLimitAngle] = flexAdcFlex;
-            for (int a = extendLimitAngle + 1; a <= flexLimitAngle; a++) {
-                if (adcDecreasing) {
-                    if (flexProfileAdc[a] > flexProfileAdc[a - 1]) flexProfileAdc[a] = flexProfileAdc[a - 1];
-                } else {
-                    if (flexProfileAdc[a] < flexProfileAdc[a - 1]) flexProfileAdc[a] = flexProfileAdc[a - 1];
-                }
-            }
-            flexAdcExtend = measuredBaseAdc;
-            hasFlexBase = true;
-            rebuildAngleLutFromProfile();
-        } else {
-            flexAdcExtend = measuredBaseAdc;
-            hasFlexBase = true;
-        }
-
-        rebuildFlexLut();
-        return true;
+    void setPressureMax(uint16_t maxP) {
+        pressureMax = (uint16_t)constrain((int)maxP, MIN_VALID_PRESSURE_MAX, 4095);
     }
 
     /**
-     * @brief 측정된 플렉스 ADC 값을 통해 현재 실제 서보모터 등가 각도(extendLimitAngle ~ flexLimitAngle)를 산출
-     */
-    uint8_t readCurrentServoAngle(uint16_t adc) {
-        if (abs((int)flexAdcExtend - (int)flexAdcFlex) < 30) return extendLimitAngle;
-
-        float rCur = adcToFlexResistanceRatio(adc);
-        float rExt = adcToFlexResistanceRatio(flexAdcExtend);
-        float rFlx = adcToFlexResistanceRatio(flexAdcFlex);
-        if (fabsf(rFlx - rExt) < 1e-4f) return extendLimitAngle;
-        bool rIncreasing = (rFlx >= rExt);
-
-        // 실측된 각도별 플렉스 저항 프로파일이 있으면 프로파일 기반 역보간으로 서보 등가 각도를 정밀 산출
-        if (hasFlexProfile && isCalibrated && (flexLimitAngle > extendLimitAngle)) {
-            float rStart = adcToFlexResistanceRatio(flexProfileAdc[extendLimitAngle]);
-            float rEnd = adcToFlexResistanceRatio(flexProfileAdc[flexLimitAngle]);
-            if (rIncreasing) {
-                if (rCur <= rStart) return extendLimitAngle;
-                if (rCur >= rEnd) return flexLimitAngle;
-            } else {
-                if (rCur >= rStart) return extendLimitAngle;
-                if (rCur <= rEnd) return flexLimitAngle;
-            }
-
-            for (int a = extendLimitAngle + 1; a <= flexLimitAngle; a++) {
-                float rPrev = adcToFlexResistanceRatio(flexProfileAdc[a - 1]);
-                float rNow = adcToFlexResistanceRatio(flexProfileAdc[a]);
-                if (rIncreasing ? (rNow >= rCur) : (rNow <= rCur)) {
-                    if (fabsf(rNow - rPrev) < 1e-5f) return (uint8_t)a;
-                    float frac = constrain((rCur - rPrev) / (rNow - rPrev), 0.0f, 1.0f);
-                    return (uint8_t)constrain((int)round((float)(a - 1) + frac), extendLimitAngle, flexLimitAngle);
-                }
-            }
-            return flexLimitAngle;
-        }
-
-        // 미보정/arccos 상태: 서보 LUT(lutSteps)와 동일 크기의 flexLut 이진 탐색으로 오차 없이 매핑
-        uint16_t steps = (lutSteps >= 2 && lutSteps <= MAX_LUT_SIZE) ? lutSteps : MAX_LUT_SIZE;
-        bool adcDecreasing = (flexLut[steps - 1] <= flexLut[0]);
-        if (adcDecreasing) {
-            if (adc >= flexLut[0]) return angleLut[0];
-            if (adc <= flexLut[steps - 1]) return angleLut[steps - 1];
-        } else {
-            if (adc <= flexLut[0]) return angleLut[0];
-            if (adc >= flexLut[steps - 1]) return angleLut[steps - 1];
-        }
-
-        int low = 0;
-        int high = (int)steps - 1;
-        while (low + 1 < high) {
-            int mid = low + (high - low) / 2;
-            bool afterOrAtMid = adcDecreasing ? (adc <= flexLut[mid]) : (adc >= flexLut[mid]);
-            if (afterOrAtMid) {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        float rLo = adcToFlexResistanceRatio(flexLut[low]);
-        float rHi = adcToFlexResistanceRatio(flexLut[low + 1]);
-        float segFrac = (fabsf(rHi - rLo) < 1e-5f) ? 0.0f : constrain((rCur - rLo) / (rHi - rLo), 0.0f, 1.0f);
-        float deg = (1.0f - segFrac) * (float)angleLut[low] + segFrac * (float)angleLut[low + 1];
-        return (uint8_t)constrain((int)round(deg), extendLimitAngle, flexLimitAngle);
-    }
-
-    uint8_t readCurrentServoAngle() {
-        return readCurrentServoAngle(readFlexAdc());
-    }
-
-    /**
-     * @brief 캘리브레이션 미실시 기본값: (flexLimit - extendLimit + 1) 단계의 arccos LUT 생성
-     */
-    void generateArccosLut(bool resetEndpoints = true) {
-        lutSteps = (uint16_t)(flexLimitAngle - extendLimitAngle + 1);
-        if (lutSteps < 2) lutSteps = 2;
-        if (lutSteps > MAX_LUT_SIZE) lutSteps = MAX_LUT_SIZE;
-
-        for (uint16_t i = 0; i < lutSteps; i++) {
-            float u = (float)i / (float)(lutSteps - 1); // 0.0 ~ 1.0 (가변 N단계)
-            float acosInput = 1.0f - (2.0f * u);        // 1.0 ~ -1.0
-
-            if (acosInput > 1.0f) acosInput = 1.0f;
-            if (acosInput < -1.0f) acosInput = -1.0f;
-
-            float normalizedAngle = acosf(acosInput) / M_PI; // 0.0 ~ 1.0
-            float deg = extendLimitAngle + normalizedAngle * (float)(flexLimitAngle - extendLimitAngle);
-            angleLut[i] = (uint8_t)constrain((int)round(deg), extendLimitAngle, flexLimitAngle);
-        }
-        isCalibrated = false;
-        hasFlexProfile = false;
-        if (resetEndpoints) {
-            flexAdcExtend = getDefaultFlexAdcExtend();
-            flexAdcFlex = getDefaultFlexAdcFlex();
-            hasFlexBase = false;
-        }
-        rebuildFlexLut();
-        resamplePressureCurve(lutSteps);
-        Serial.printf("[LUT #%u] %u단계(%u°~%u°) 역코사인(arccos) 기본 LUT 생성 완료\n",
-                      motorId, lutSteps, extendLimitAngle, flexLimitAngle);
-    }
-
-    /**
-     * @brief 캘리브레이션 대기 중 비상 정지/텔레메트리 콜백 주기적 확인
+     * @brief 대기 중 중단/텔레메트리 콜백 확인
      * @return true면 중단 요청(Abort), false면 정상 진행
      */
     static bool waitWithAbortCheck(unsigned long ms, bool (*onStepCheckAbort)()) {
@@ -449,233 +210,304 @@ public:
         return (onStepCheckAbort && onStepCheckAbort());
     }
 
+    static void smoothDeciProfile(uint16_t *arr, int maxIdx) {
+        static uint16_t smoothTmp[MAX_LUT_SIZE];
+        if (maxIdx < 2) return;
+        for (int a = 0; a <= maxIdx; a++) {
+            int lo = max(0, a - 2);
+            int hi = min(maxIdx, a + 2);
+            uint32_t sum = 0;
+            uint32_t cnt = 0;
+            for (int k = lo; k <= hi; k++) {
+                sum += arr[k];
+                cnt++;
+            }
+            smoothTmp[a] = (uint16_t)((sum + cnt / 2U) / cnt);
+        }
+        for (int a = 0; a <= maxIdx; a++) {
+            arr[a] = smoothTmp[a];
+        }
+    }
+
     /**
-     * @brief 서보모터 왕복 스윕을 통한 양끝 한계 지점 탐색 및 (flexLimit - extendLimit + 1) 단계 선형 LUT 생성
-     * @details 1. 서보모터를 신전 방향과 굴곡 방향으로 움직여 누적 플렉스 ADC 변화가 멈추는 실제 기구적 한계점을 찾음
-     *          2. 신전 한계각 ~ 굴곡 한계각 사이의 모든 정수 각도 개수(lutSteps)만큼 LUT 단계를 설정하고,
-     *             압력 패킷에 따라 플렉스 센서가 선형으로 변하도록 서보 각도를 역매핑함
-     *          3. 스윕 도중 onStepCheckAbort()가 true를 반환하면 기존 한계각/LUT를 보존한 채 즉시 중단함
-     * @return true: 스윕 정상 완료(미감지 시 arccos 복원 포함), false: 일시정지/비상정지 요청으로 중단됨
+     * @brief 0° -> 180°(최대각도) -> 0° 양방향 0.5초/1° 스윕 및 실제 손가락 각도 1:1 LUT 생성
+     * @details 소형 서보혼·와이어 유격으로 초기/구간 변화량이 작아도 중간에 조기 종료하지 않고
+     *          충분히(최소 180°까지 또는 큰 변위 후 10초간 완전 정지 시) 스윕한 뒤 평활화·한계각 확정 수행
      */
-    bool runFullFlexCalibration(Servo &servo, bool (*onStepCheckAbort)() = nullptr) {
-        Serial.printf("[CALIB #%u (GPIO %u)] 플렉스 센서 기반 양끝 한계 탐색 및 선형화 캘리브레이션 시작...\n",
-                      motorId, flexSensorPin);
+    bool runBidirectionalFlexSweep(
+        Servo &servo,
+        bool (*onStepCheckAbort)() = nullptr,
+        void (*onProgress)(uint8_t angle, bool isUp, uint8_t maxAng, int16_t deltaDeciAdc) = nullptr,
+        char *failReason = nullptr,
+        size_t failReasonLen = 0) {
+        static uint16_t tmpUp[MAX_LUT_SIZE];
+        static uint16_t tmpDown[MAX_LUT_SIZE];
+        memset(tmpUp, 0, sizeof(tmpUp));
+        memset(tmpDown, 0, sizeof(tmpDown));
 
-        uint16_t sweepAdc[MAX_LUT_SIZE] = {0};
-
-        // 0. 중간 각도(90도)에서 출발
-        servo.write(90);
-        if (waitWithAbortCheck(CALIB_INITIAL_SETTLE_MS, onStepCheckAbort)) {
-            Serial.printf("[CALIB #%u] 중단 요청 감지 -> 기존 보정 데이터를 유지하고 스윕을 취소합니다.\n", motorId);
+        // 0°로 이동 후 안정화
+        servo.write(0);
+        if (onProgress) onProgress(0, true, 180, 0);
+        if (waitWithAbortCheck(CALIB_START_SETTLE_MS, onStepCheckAbort)) {
+            if (failReason) snprintf(failReason, failReasonLen, "사용자 취소/비상 정지");
             return false;
         }
 
-        // 1-A. 신전 한계각 탐색 (90도 -> 0도 방향 스윕)
-        uint16_t anchorAdc = readFlexAdc();
-        uint8_t lastMovingAngle = 90;
-        int stallSteps = 0;
+        uint16_t startDeci = readFlexDeciAdc(128);
+        uint16_t startAdc = (uint16_t)((startDeci + 5U) / 10U);
+        if (!isFlexSensorValid(startAdc)) {
+            if (failReason) {
+                snprintf(failReason, failReasonLen,
+                         "플렉스 센서 ADC(%u)가 유효 범위(%u~%u) 밖입니다. 배선을 확인하세요.",
+                         startAdc, FLEX_ADC_MIN_VALID, FLEX_ADC_MAX_VALID);
+            }
+            return false;
+        }
+        tmpUp[0] = startDeci;
 
-        for (int angle = 90; angle >= 0; angle--) {
+        // 1단계: 0° -> 180° 상승 스윕 (0.5초당 1도)
+        int stoppedAngle = 180;
+        for (int angle = 1; angle <= 180; angle++) {
             servo.write(angle);
+            int16_t prevDelta = (int16_t)((int)tmpUp[angle - 1] - (int)startDeci);
+            if (onProgress) onProgress((uint8_t)angle, true, 180, prevDelta);
             if (waitWithAbortCheck(CALIB_SWEEP_STEP_MS, onStepCheckAbort)) {
-                Serial.printf("[CALIB #%u] 신전 탐색 중 중단 요청 감지 -> 스윕 취소\n", motorId);
+                servo.write(0);
+                if (failReason) snprintf(failReason, failReasonLen, "상승 스윕 중 사용자 취소");
                 return false;
             }
-            uint16_t curAdc = readFlexAdc();
 
-            if (abs((int)curAdc - (int)anchorAdc) >= FLEX_MOVE_MIN_DELTA) {
-                // 손가락이 정상적으로 계속 펴지고 있음 -> 기준점 갱신
-                anchorAdc = curAdc;
-                lastMovingAngle = (uint8_t)angle;
-                stallSteps = 0;
-            } else if (angle < 90 - 15) {
-                // 초기 와이어 유격 구간(15도) 통과 후 LIMIT_STALL_STEPS(12도) 동안 변화가 없으면 신전 한계로 확정
-                stallSteps++;
-                if (stallSteps >= LIMIT_STALL_STEPS) {
+            uint16_t curDeci = readFlexDeciAdc(128);
+            tmpUp[angle] = curDeci;
+            int16_t curDelta = (int16_t)((int)curDeci - (int)startDeci);
+            if (onProgress) onProgress((uint8_t)angle, true, 180, curDelta);
+
+            // 조기 종료는 120° 이상 & 큰 가동폭(60.0 ADC 이상) 도달 후 연속 20°(10초) 완전 정체 시에만 허용
+            if (angle >= 120 && abs((int)curDeci - (int)startDeci) >= EARLY_STOP_MIN_SPAN_DECI) {
+                uint16_t winMin = tmpUp[angle - EARLY_STOP_WINDOW_DEG];
+                uint16_t winMax = winMin;
+                for (int k = angle - EARLY_STOP_WINDOW_DEG + 1; k <= angle; k++) {
+                    if (tmpUp[k] < winMin) winMin = tmpUp[k];
+                    if (tmpUp[k] > winMax) winMax = tmpUp[k];
+                }
+                if ((int)(winMax - winMin) <= EARLY_STOP_FLAT_DECI) {
+                    stoppedAngle = angle;
                     break;
                 }
             }
         }
-        uint8_t newExtendLimit = lastMovingAngle;
-        servo.write(newExtendLimit);
-        if (waitWithAbortCheck(CALIB_LIMIT_SETTLE_MS, onStepCheckAbort)) {
-            Serial.printf("[CALIB #%u] 신전 한계 정착 중 중단 요청 감지 -> 스윕 취소\n", motorId);
+
+        // 상승 프로파일 평활화 후 전체 순수 변화폭 및 최대 한계각(정체 구간 제거) 산출
+        smoothDeciProfile(tmpUp, stoppedAngle);
+
+        uint16_t baseDeci = tmpUp[0];
+        uint16_t peakDeci = baseDeci;
+        int maxAbsDelta = 0;
+        for (int a = 1; a <= stoppedAngle; a++) {
+            int d = abs((int)tmpUp[a] - (int)baseDeci);
+            if (d > maxAbsDelta) {
+                maxAbsDelta = d;
+                peakDeci = tmpUp[a];
+            }
+        }
+
+        if (maxAbsDelta < MIN_TOTAL_FLEX_SPAN_DECI) {
+            servo.write(0);
+            if (failReason) {
+                snprintf(failReason, failReasonLen,
+                         "0°~180° 스윕 변화폭이 %.1f ADC로 너무 작습니다 (최소 1.5 ADC 필요, 시작=%.1f, 끝=%.1f). 와이어 연결을 확인하세요.",
+                         (float)maxAbsDelta / 10.0f,
+                         (float)baseDeci / 10.0f,
+                         (float)tmpUp[stoppedAngle] / 10.0f);
+            }
             return false;
         }
-        uint16_t newAdcExtend = readFlexAdc();
 
-        // 1-B. 굴곡 한계각 탐색 및 각도별 플렉스 응답 측정 (newExtendLimit -> 180도 스윕)
-        anchorAdc = newAdcExtend;
-        lastMovingAngle = newExtendLimit;
-        stallSteps = 0;
-
-        for (int angle = newExtendLimit; angle <= 180; angle++) {
-            servo.write(angle);
-            if (waitWithAbortCheck(CALIB_SWEEP_STEP_MS, onStepCheckAbort)) {
-                Serial.printf("[CALIB #%u] 굴곡 탐색 중 중단 요청 감지 -> 스윕 취소\n", motorId);
-                return false;
-            }
-            uint16_t curAdc = readFlexAdc();
-            sweepAdc[angle] = curAdc;
-
-            if (abs((int)curAdc - (int)anchorAdc) >= FLEX_MOVE_MIN_DELTA) {
-                // 손가락이 정상적으로 계속 굽혀지고 있음 -> 기준점 갱신
-                anchorAdc = curAdc;
-                lastMovingAngle = (uint8_t)angle;
-                stallSteps = 0;
-            } else if (angle > newExtendLimit + 20) {
-                stallSteps++;
-                if (stallSteps >= LIMIT_STALL_STEPS) {
+        // 180° 이전 각도에서 플렉스 센서가 변하지 않는 정체 구간이 있다면 그 시작 각도를 최대 각도로 확정
+        int tolDeci = max(5, maxAbsDelta / 35);
+        int detectedMaxInt = stoppedAngle;
+        if (abs((int)tmpUp[stoppedAngle] - (int)peakDeci) <= tolDeci * 2) {
+            for (int a = stoppedAngle; a >= 10; a--) {
+                if (abs((int)tmpUp[a] - (int)tmpUp[stoppedAngle]) <= tolDeci) {
+                    detectedMaxInt = a;
+                } else {
                     break;
                 }
             }
         }
-        uint8_t newFlexLimit = lastMovingAngle;
-        if (newFlexLimit <= newExtendLimit + 15) {
-            // 센서가 미연결되었거나 변화가 감지되지 않은 경우 안전 기본 범위(0~180도) 복원
-            extendLimitAngle = 0;
-            flexLimitAngle = 180;
-            generateArccosLut(!hasFlexBase);
-            servo.write(extendLimitAngle);
-            Serial.printf("[CALIB #%u] 플렉스 센서 변화가 감지되지 않아 기본 arccos LUT(0°~180°)를 유지합니다.\n", motorId);
-            return true;
-        }
-        uint16_t newAdcFlex = sweepAdc[newFlexLimit];
+        if (detectedMaxInt < 10) detectedMaxInt = min(10, stoppedAngle);
+        uint8_t detectedMax = (uint8_t)detectedMaxInt;
 
-        // 모든 스윕이 정상 완료된 시점에만 멤버 변수 커밋
-        extendLimitAngle = newExtendLimit;
-        flexLimitAngle = newFlexLimit;
-        flexAdcExtend = newAdcExtend;
-        flexAdcFlex = newAdcFlex;
-
-        // 각도별 실측 플렉스 ADC 프로파일 구축 (3점 평활화 + 단조성 보정)
-        bool adcDecreasing = (newAdcFlex <= newAdcExtend);
-        flexProfileAdc[extendLimitAngle] = newAdcExtend;
-        flexProfileAdc[flexLimitAngle] = newAdcFlex;
-        for (int a = extendLimitAngle + 1; a < flexLimitAngle; a++) {
-            uint32_t avg = (uint32_t)sweepAdc[a - 1] + (uint32_t)sweepAdc[a] + (uint32_t)sweepAdc[a + 1];
-            flexProfileAdc[a] = (uint16_t)(avg / 3U);
-        }
-        for (int a = extendLimitAngle + 1; a <= flexLimitAngle; a++) {
-            if (adcDecreasing) {
-                if (flexProfileAdc[a] > flexProfileAdc[a - 1]) {
-                    flexProfileAdc[a] = flexProfileAdc[a - 1];
+        // 2단계: 정지 각도 -> 0° 부드러운 연속 하강 스윕 (0.5초당 1도, 와이어 유격 보완용 별도 저장)
+        for (int angle = stoppedAngle; angle >= 0; angle--) {
+            if (angle < stoppedAngle) {
+                servo.write(angle);
+                int16_t curDelta = (angle <= (int)detectedMax && angle + 1 <= stoppedAngle)
+                                       ? (int16_t)((int)tmpDown[min(angle + 1, (int)detectedMax)] - (int)startDeci)
+                                       : 0;
+                if (onProgress) onProgress((uint8_t)min(angle, (int)detectedMax), false, detectedMax, curDelta);
+                if (waitWithAbortCheck(CALIB_SWEEP_STEP_MS, onStepCheckAbort)) {
+                    servo.write(0);
+                    if (failReason) snprintf(failReason, failReasonLen, "하강 스윕 중 사용자 취소");
+                    return false;
                 }
-            } else {
-                if (flexProfileAdc[a] < flexProfileAdc[a - 1]) {
-                    flexProfileAdc[a] = flexProfileAdc[a - 1];
+            }
+            if (angle <= (int)detectedMax) {
+                uint16_t curDeci = readFlexDeciAdc(128);
+                tmpDown[angle] = curDeci;
+                if (onProgress) {
+                    onProgress((uint8_t)angle, false, detectedMax, (int16_t)((int)curDeci - (int)startDeci));
                 }
             }
         }
-        flexAdcExtend = flexProfileAdc[extendLimitAngle];
-        flexAdcFlex = flexProfileAdc[flexLimitAngle];
-        hasFlexBase = true;
-        hasFlexProfile = true;
+        smoothDeciProfile(tmpDown, detectedMax);
 
-        // 2. 신전 한계각 ~ 굴곡 한계각 사이의 모든 정수 각도 수(lutSteps)로 LUT 크기 설정
-        // 3. 저항 역산 선형화 비율(0~100% 굽힘)에 대응하는 서보모터 각도를 프로파일 역보간으로 1:1 매칭
-        rebuildAngleLutFromProfile();
+        // 스윕 완료 -> 0° 유지 및 데이터 커밋
+        servo.write(0);
+        extendLimitAngle = 0;
+        flexLimitAngle = detectedMax;
+        lutSteps = (uint16_t)detectedMax + 1;
 
-        // 캘리브레이션 종료 후 신전 한계각 위치로 복귀
-        servo.write(extendLimitAngle);
+        for (int a = 0; a <= detectedMax; a++) {
+            flexProfileUp[a] = tmpUp[a];
+            flexProfileDown[a] = tmpDown[a];
+        }
+        flexAdcExtend = (uint16_t)((flexProfileUp[0] + 5U) / 10U);
+        flexAdcFlex = (uint16_t)((flexProfileUp[detectedMax] + 5U) / 10U);
+        flexZeroAdc = flexAdcExtend;
+        hasFlexZero = true;
+
+        // 서보 각도별 플렉스 센서값으로부터 실제 손가락 각도(0.1° 단위) 1:1 LUT 생성
+        buildActualAngleLutsFromProfiles();
+
         isCalibrated = true;
-        rebuildFlexLut();
-        resamplePressureCurve(lutSteps);
-
-        Serial.printf("[CALIB #%u] 완료! 신전 한계각=%u°(ADC:%u), 굴곡 한계각=%u°(ADC:%u) -> 저항 역산 실측 프로파일 + %u단계 통합 LUT 생성\n",
-                      motorId, extendLimitAngle, flexAdcExtend, flexLimitAngle, flexAdcFlex, lutSteps);
+        // 모터 한계각이 새로 측정되었으므로 기존 FSR 1:1:1 LUT는 무효화 (다음 FSR 캘리 단계에서 재구축)
+        isPressureCalibrated = false;
+        for (int i = 0; i < MAX_LUT_SIZE; i++) {
+            fsrLutUp[i] = 0;
+            fsrLutDown[i] = 0;
+        }
         return true;
     }
 
     /**
-     * @brief 5초 연속 램프(0% -> 100% 일정 속도 가압) 샘플로부터 서보 LUT(lutSteps)와 동일 크기의 압력 선형화 LUT 생성
-     * @details 가압 시작 전 무부하 구간을 트리밍하고, 시작점~최고점 구간을 (lutSteps - 1)등분해 단조 비감소 압력 커브를 구축
+     * @brief 양방향 실측 플렉스 프로파일로부터 실제 손가락 각도 LUT(0.1° 단위) 계산
+     * @details 상승/하강 각각 자체 양끝단으로 정규화해 하강 시 클리핑/드리프트 왜곡 방지
      */
-    bool buildPressureCurveFromRamp(const uint16_t *samples, int count) {
-        if (samples == nullptr || count < 10) return false;
+    void buildActualAngleLutsFromProfiles() {
+        if (lutSteps < 2) return;
+        float rExtUp = deciAdcToFlexResistanceRatio(flexProfileUp[0]);
+        float rFlxUp = deciAdcToFlexResistanceRatio(flexProfileUp[flexLimitAngle]);
+        float rSpanUp = rFlxUp - rExtUp;
 
-        uint16_t peakVal = 0;
-        int peakIdx = 0;
-        for (int i = 0; i < count; i++) {
-            if (samples[i] >= peakVal) {
-                peakVal = samples[i];
-                peakIdx = i;
-            }
-        }
-        if (peakVal < MIN_VALID_PRESSURE_MAX) return false;
-
-        int startThresh = max(15, (int)((float)peakVal * 0.03f));
-        int startIdx = 0;
-        for (int k = 0; k <= peakIdx; k++) {
-            if ((int)samples[k] >= startThresh) {
-                startIdx = (k > 0) ? (k - 1) : 0;
-                break;
-            }
-        }
-        if (peakIdx - startIdx < 10) {
-            startIdx = 0;
-        }
-        int span = peakIdx - startIdx;
-        if (span < 1) return false;
-
-        uint16_t targetSteps = (lutSteps >= 2 && lutSteps <= MAX_LUT_SIZE) ? lutSteps : MAX_LUT_SIZE;
-        for (uint16_t j = 0; j < targetSteps; j++) {
-            if (j == 0) {
-                pressureCurve[j] = 0;
-                continue;
-            }
-            if (j == targetSteps - 1) {
-                pressureCurve[j] = peakVal;
-                continue;
-            }
-            float pos = (float)startIdx + ((float)j / (float)(targetSteps - 1)) * (float)span;
-            int idx0 = constrain((int)floorf(pos), startIdx, peakIdx);
-            int idx1 = min(peakIdx, idx0 + 1);
-            float frac = pos - (float)idx0;
-            float interp = (1.0f - frac) * (float)samples[idx0] + frac * (float)samples[idx1];
-            int prevIdx = max(startIdx, idx0 - 1);
-            int nextIdx = min(peakIdx, idx1 + 1);
-            float smoothed = 0.5f * interp + 0.25f * (float)samples[prevIdx] + 0.25f * (float)samples[nextIdx];
-            pressureCurve[j] = (uint16_t)constrain((int)round(smoothed), 0, 4095);
+        float rExtDn = deciAdcToFlexResistanceRatio(flexProfileDown[0]);
+        float rFlxDn = deciAdcToFlexResistanceRatio(flexProfileDown[flexLimitAngle]);
+        float rSpanDn = rFlxDn - rExtDn;
+        if (fabsf(rSpanDn) < 1e-5f) {
+            rExtDn = rExtUp;
+            rSpanDn = rSpanUp;
         }
 
-        // 단조 비감소 보장 (역매핑 시 구간 역전 방지)
-        for (uint16_t j = 1; j < targetSteps; j++) {
-            if (pressureCurve[j] < pressureCurve[j - 1]) {
-                pressureCurve[j] = pressureCurve[j - 1];
+        if (fabsf(rSpanUp) < 1e-5f) {
+            for (uint16_t a = 0; a < lutSteps; a++) {
+                actualAngleUp[a] = a * 10;
+                actualAngleDown[a] = a * 10;
+            }
+            return;
+        }
+
+        for (uint16_t a = 0; a < lutSteps; a++) {
+            float rUp = deciAdcToFlexResistanceRatio(flexProfileUp[a]);
+            float uUp = constrain((rUp - rExtUp) / rSpanUp, 0.0f, 1.0f);
+            actualAngleUp[a] = (uint16_t)roundf(uUp * (float)flexLimitAngle * 10.0f);
+
+            float rDn = deciAdcToFlexResistanceRatio(flexProfileDown[a]);
+            float uDn = constrain((rDn - rExtDn) / rSpanDn, 0.0f, 1.0f);
+            actualAngleDown[a] = (uint16_t)roundf(uDn * (float)flexLimitAngle * 10.0f);
+        }
+
+        // 미세 노이즈로 인한 단조성 깨짐 방지 (실제 각도는 서보각 증가에 따라 비감소)
+        for (uint16_t a = 1; a < lutSteps; a++) {
+            if (actualAngleUp[a] < actualAngleUp[a - 1]) {
+                actualAngleUp[a] = actualAngleUp[a - 1];
+            }
+            if (actualAngleDown[a] < actualAngleDown[a - 1]) {
+                actualAngleDown[a] = actualAngleDown[a - 1];
             }
         }
-        pressureCurve[targetSteps - 1] = peakVal;
-        pressureLutSteps = targetSteps;
+    }
 
+    /**
+     * @brief 시간별 FSR 측정 데이터(t=0 ~ t=t_0)로부터 1:1:1 LUT 생성
+     * @details 1. 실제 각도 값에서 ratio_n = (angle[n] - min) / (max - min) 계산 후 t_n = t_0 * ratio_n 시점의 FSR 추출
+     *          2. 과하게 감소하는 구간(>15% peak)이 있으면 false 반환 -> 재측정 유도
+     *          3. 약간 감소하는 구간이 있으면 근처 스파이크를 찾아 앞뒤 값의 평균으로 대체
+     */
+    bool buildFsrLutFromTimeSeries(
+        const uint16_t *samples,
+        const uint32_t *timesMs,
+        int count,
+        char *errMsg = nullptr,
+        size_t errMsgLen = 0) {
+        if (!isCalibrated || lutSteps < 2) {
+            if (errMsg) snprintf(errMsg, errMsgLen, "모터 한계각 캘리브레이션이 먼저 완료되어야 합니다.");
+            return false;
+        }
+        if (samples == nullptr || timesMs == nullptr || count < 5) {
+            if (errMsg) snprintf(errMsg, errMsgLen, "FSR 측정 샘플 수가 너무 적습니다.");
+            return false;
+        }
+
+        uint32_t t0 = timesMs[count - 1];
+        uint16_t peakVal = samples[count - 1];
+        if (t0 < 100 || peakVal < MIN_VALID_PRESSURE_MAX) {
+            if (errMsg) {
+                snprintf(errMsg, errMsgLen,
+                         "최대 FSR 값(%u)이 너무 낮거나(%u 미만) 가압 시간(%lums)이 너무 짧습니다.",
+                         peakVal, MIN_VALID_PRESSURE_MAX, (unsigned long)t0);
+            }
+            return false;
+        }
+
+        static uint16_t tmpUp[MAX_LUT_SIZE];
+        static uint16_t tmpDown[MAX_LUT_SIZE];
+        memset(tmpUp, 0, sizeof(tmpUp));
+        memset(tmpDown, 0, sizeof(tmpDown));
+
+        if (!extractAndFilterFsrList(actualAngleUp, samples, timesMs, count, t0, peakVal, tmpUp, errMsg, errMsgLen)) {
+            return false;
+        }
+        if (!extractAndFilterFsrList(actualAngleDown, samples, timesMs, count, t0, peakVal, tmpDown, errMsg, errMsgLen)) {
+            return false;
+        }
+
+        for (uint16_t i = 0; i < lutSteps; i++) {
+            fsrLutUp[i] = tmpUp[i];
+            fsrLutDown[i] = tmpDown[i];
+        }
         setPressureMax(peakVal);
         isPressureCalibrated = true;
         return true;
     }
 
     /**
-     * @brief 실시간 FSR 압력에 대응하는 LUT 인덱스 위치(0.0 ~ lutSteps - 1)를 이진 탐색으로 산출
+     * @brief 실시간 FSR 압력값을 1:1:1 LUT에서 찾아 목표 서보 각도(0 ~ flexLimitAngle)로 변환
+     * @param pressure 영점 차감 및 필터링된 FSR 값
+     * @param flexing true면 상승(0->max) LUT, false면 하강(max->0) LUT 사용 (와이어 유격 보완)
      */
-    float findPressureStepPosition(uint16_t pressure) const {
-        uint16_t maxP = (pressureMax >= MIN_VALID_PRESSURE_MAX) ? pressureMax : DEFAULT_PRESSURE_MAX;
-        uint16_t steps = (lutSteps >= 2 && lutSteps <= MAX_LUT_SIZE) ? lutSteps : MAX_LUT_SIZE;
-        if (pressure == 0) return 0.0f;
-        if (pressure >= maxP) return (float)(steps - 1);
+    uint8_t mapPressureToServoAngle(uint16_t pressure, bool flexing) const {
+        if (!isFullyReady()) return 0;
+        const uint16_t *lut = flexing ? fsrLutUp : fsrLutDown;
 
-        if (!isPressureCalibrated || pressureLutSteps != steps || pressureCurve[steps - 1] < MIN_VALID_PRESSURE_MAX) {
-            return constrain(((float)pressure / (float)maxP) * (float)(steps - 1), 0.0f, (float)(steps - 1));
-        }
+        if (pressure == 0 || pressure <= lut[0]) return 0;
+        if (pressure >= lut[lutSteps - 1]) return flexLimitAngle;
 
-        float curveMax = (float)pressureCurve[steps - 1];
-        float effP = ((float)pressure * curveMax) / (float)maxP;
-        if (effP <= (float)pressureCurve[0]) return 0.0f;
-        if (effP >= curveMax) return (float)(steps - 1);
-
+        // 이진 탐색으로 lut[hi] >= pressure 인 첫 인덱스 탐색
         int low = 1;
-        int high = (int)steps - 1;
+        int high = (int)lutSteps - 1;
         while (low < high) {
             int mid = low + (high - low) / 2;
-            if ((float)pressureCurve[mid] >= effP) {
+            if (lut[mid] >= pressure) {
                 high = mid;
             } else {
                 low = mid + 1;
@@ -683,62 +515,54 @@ public:
         }
         int hi = low;
         int lo = hi - 1;
-        if (pressureCurve[hi] <= pressureCurve[lo]) {
-            return (float)hi;
+        if (lut[hi] <= lut[lo]) {
+            return (uint8_t)hi;
         }
-        float segFrac = (effP - (float)pressureCurve[lo]) /
-                        (float)(pressureCurve[hi] - pressureCurve[lo]);
-        return (float)lo + constrain(segFrac, 0.0f, 1.0f);
+        float frac = (float)(pressure - lut[lo]) / (float)(lut[hi] - lut[lo]);
+        float deg = (float)lo + constrain(frac, 0.0f, 1.0f);
+        return (uint8_t)constrain((int)roundf(deg), 0, (int)flexLimitAngle);
     }
 
     /**
-     * @brief 실시간 FSR 압력을 체감 압력 비율(0.0 ~ 1.0)로 역매핑 (FSR 비선형성 제거)
+     * @brief 목표 서보 각도에 대응하는 목표 실제 손가락 각도(정수 °) 조회
      */
-    float mapPressureToRatio(uint16_t pressure) const {
-        uint16_t steps = (lutSteps >= 2 && lutSteps <= MAX_LUT_SIZE) ? lutSteps : MAX_LUT_SIZE;
-        return findPressureStepPosition(pressure) / (float)max(1, (int)steps - 1);
+    uint8_t getTargetFingerAngle(uint8_t servoDeg, bool flexing) const {
+        if (!isCalibrated || lutSteps < 2) return 0;
+        uint8_t idx = (servoDeg >= lutSteps) ? (uint8_t)(lutSteps - 1) : servoDeg;
+        uint16_t ang10 = flexing ? actualAngleUp[idx] : actualAngleDown[idx];
+        return (uint8_t)constrain((int)roundf((float)ang10 / 10.0f), 0, 180);
     }
 
     /**
-     * @brief 체감 굽힘 비율 u(0.0 ~ 1.0)에 1:1 대응하는 목표 서보 각도 산출
+     * @brief 실시간 플렉스 센서 0.1 ADC로부터 현재 실제 손가락 각도(정수 °) 산출
      */
-    uint8_t mapRatioToAngle(float u) const {
-        if (u <= 0.0f) return angleLut[0];
-        if (u >= 1.0f) return angleLut[lutSteps - 1];
+    uint8_t readCurrentFingerAngleFromDeci(uint16_t flexDeciAdc) const {
+        uint16_t adc = (uint16_t)((flexDeciAdc + 5U) / 10U);
+        if (!isCalibrated || lutSteps < 2 || !isFlexSensorValid(adc)) return 0;
+        float rExt = deciAdcToFlexResistanceRatio(flexProfileUp[0]);
+        float rFlx = deciAdcToFlexResistanceRatio(flexProfileUp[flexLimitAngle]);
+        float rSpan = rFlx - rExt;
+        if (fabsf(rSpan) < 1e-5f) return 0;
 
-        // 체감 압력 비율 u(0.0 ~ 1.0)를 0 ~ (lutSteps - 1) 인덱스로 매핑 및 보간
-        float normalized = u * (float)(lutSteps - 1);
-        int idx = (int)normalized;
-        float frac = normalized - idx;
-
-        if (idx >= (int)lutSteps - 1) return angleLut[lutSteps - 1];
-
-        float angle = (1.0f - frac) * angleLut[idx] + frac * angleLut[idx + 1];
-        return (uint8_t)constrain((int)round(angle), extendLimitAngle, flexLimitAngle);
+        float rCur = deciAdcToFlexResistanceRatio(flexDeciAdc);
+        float u = constrain((rCur - rExt) / rSpan, 0.0f, 1.0f);
+        return (uint8_t)constrain((int)roundf(u * (float)flexLimitAngle), 0, (int)flexLimitAngle);
     }
 
     /**
-     * @brief 입력 압력값(0 ~ pressureMax)을 압력 선형화 역매핑 + 동일 크기(lutSteps) 서보 LUT로 1:1 직접 변환
+     * @brief 실시간 플렉스 센서 정수 ADC로부터 현재 실제 손가락 각도(정수 °) 산출
      */
-    uint8_t mapPressureToAngle(uint16_t pressure) {
-        float stepPos = findPressureStepPosition(pressure);
-        int idx = (int)stepPos;
-        float frac = stepPos - (float)idx;
-        if (idx >= (int)lutSteps - 1) return angleLut[lutSteps - 1];
-        float angle = (1.0f - frac) * (float)angleLut[idx] + frac * (float)angleLut[idx + 1];
-        return (uint8_t)constrain((int)round(angle), extendLimitAngle, flexLimitAngle);
+    uint8_t readCurrentFingerAngle(uint16_t flexAdc) const {
+        return readCurrentFingerAngleFromDeci((uint16_t)(flexAdc * 10U));
     }
 
     /**
-     * @brief NVS(비휘발성 메모리)에 채널별 통합 LUT(angleLut, flexLut, pressureCurve), 한계 지점 및 기준점 저장
+     * @brief NVS에 양방향 1:1:1 LUT 및 기준점 즉시 저장
      */
-    void saveToNvs(Preferences &prefs) {
+    void saveToNvs(Preferences &prefs) const {
         char key[16];
-        snprintf(key, sizeof(key), "%slut_tbl", nvsPrefix);
-        prefs.putBytes(key, angleLut, sizeof(angleLut));
-
-        snprintf(key, sizeof(key), "%slut_stp", nvsPrefix);
-        prefs.putUShort(key, lutSteps);
+        snprintf(key, sizeof(key), "%sver", nvsPrefix);
+        prefs.putUChar(key, LUT_NVS_VERSION);
 
         snprintf(key, sizeof(key), "%sext_lim", nvsPrefix);
         prefs.putUChar(key, extendLimitAngle);
@@ -746,194 +570,239 @@ public:
         snprintf(key, sizeof(key), "%sflx_lim", nvsPrefix);
         prefs.putUChar(key, flexLimitAngle);
 
+        snprintf(key, sizeof(key), "%slut_stp", nvsPrefix);
+        prefs.putUShort(key, lutSteps);
+
+        snprintf(key, sizeof(key), "%sfz_adc", nvsPrefix);
+        prefs.putUShort(key, flexZeroAdc);
+
+        snprintf(key, sizeof(key), "%sfz_ok", nvsPrefix);
+        prefs.putBool(key, hasFlexZero);
+
         snprintf(key, sizeof(key), "%sadc_ext", nvsPrefix);
         prefs.putUShort(key, flexAdcExtend);
 
         snprintf(key, sizeof(key), "%sadc_flx", nvsPrefix);
         prefs.putUShort(key, flexAdcFlex);
 
-        snprintf(key, sizeof(key), "%sfz_cal", nvsPrefix);
-        prefs.putBool(key, hasFlexBase);
-
         snprintf(key, sizeof(key), "%sis_cal", nvsPrefix);
         prefs.putBool(key, isCalibrated);
-
-        snprintf(key, sizeof(key), "%sflx_lut", nvsPrefix);
-        prefs.putBytes(key, flexLut, sizeof(flexLut));
-
-        snprintf(key, sizeof(key), "%sflx_pf", nvsPrefix);
-        prefs.putBytes(key, flexProfileAdc, sizeof(flexProfileAdc));
-
-        snprintf(key, sizeof(key), "%shas_pf", nvsPrefix);
-        prefs.putBool(key, hasFlexProfile);
-
-        snprintf(key, sizeof(key), "%sp_max", nvsPrefix);
-        prefs.putUShort(key, pressureMax);
-
-        snprintf(key, sizeof(key), "%sp_stp", nvsPrefix);
-        prefs.putUShort(key, pressureLutSteps);
-
-        snprintf(key, sizeof(key), "%sp_lut", nvsPrefix);
-        prefs.putBytes(key, pressureCurve, sizeof(pressureCurve));
 
         snprintf(key, sizeof(key), "%sp_cal", nvsPrefix);
         prefs.putBool(key, isPressureCalibrated);
 
-        Serial.printf("[NVS #%u] %u단계 통합 LUT(서보·플렉스·압력), 기본점(%u), 압력곡선(%s, max=%u) 저장 완료\n",
-                      motorId, lutSteps, flexAdcExtend,
-                      isPressureCalibrated ? "보정" : "선형", pressureMax);
+        snprintf(key, sizeof(key), "%sp_max", nvsPrefix);
+        prefs.putUShort(key, pressureMax);
+
+        // 양방향 프로파일 및 1:1:1 LUT 저장
+        snprintf(key, sizeof(key), "%sfp_up", nvsPrefix);
+        prefs.putBytes(key, flexProfileUp, sizeof(flexProfileUp));
+
+        snprintf(key, sizeof(key), "%sfp_dn", nvsPrefix);
+        prefs.putBytes(key, flexProfileDown, sizeof(flexProfileDown));
+
+        snprintf(key, sizeof(key), "%saa_up", nvsPrefix);
+        prefs.putBytes(key, actualAngleUp, sizeof(actualAngleUp));
+
+        snprintf(key, sizeof(key), "%saa_dn", nvsPrefix);
+        prefs.putBytes(key, actualAngleDown, sizeof(actualAngleDown));
+
+        snprintf(key, sizeof(key), "%sfs_up", nvsPrefix);
+        prefs.putBytes(key, fsrLutUp, sizeof(fsrLutUp));
+
+        snprintf(key, sizeof(key), "%sfs_dn", nvsPrefix);
+        prefs.putBytes(key, fsrLutDown, sizeof(fsrLutDown));
+
+        Serial.printf("[NVS #%u] 1:1:1 양방향 LUT 저장 완료 (0°~%u°, %u단계, 모터=%s, FSR=%s, max=%u)\n",
+                      motorId, flexLimitAngle, lutSteps,
+                      isCalibrated ? "OK" : "미보정",
+                      isPressureCalibrated ? "OK" : "미보정",
+                      pressureMax);
     }
 
     /**
-     * @brief NVS에서 저장된 채널별 통합 LUT, 플렉스 기준점 및 압력 선형화 곡선 로드 (구형 33점 압력곡선 자동 업그레이드 포함)
-     * @return true: 실제 플렉스 보정 완료 데이터가 유효하게 로드됨, false: 미보정 또는 저장 데이터 없음
+     * @brief NVS에서 양방향 1:1:1 LUT 로드 (구버전/미보정 시 arccos 생성 없이 미보정 상태 유지)
      */
     bool loadFromNvs(Preferences &prefs) {
+        clearAllData();
         char key[16];
-        snprintf(key, sizeof(key), "%sfz_cal", nvsPrefix);
-        hasFlexBase = prefs.getBool(key, false);
-
-        char keyTbl[16];
-        snprintf(keyTbl, sizeof(keyTbl), "%slut_tbl", nvsPrefix);
-        bool hasTbl = (prefs.isKey(keyTbl) && prefs.getBytesLength(keyTbl) == sizeof(angleLut));
-
-        if (hasTbl) {
-            prefs.getBytes(keyTbl, angleLut, sizeof(angleLut));
-
-            snprintf(key, sizeof(key), "%sext_lim", nvsPrefix);
-            extendLimitAngle = prefs.getUChar(key, 0);
-
-            snprintf(key, sizeof(key), "%sflx_lim", nvsPrefix);
-            flexLimitAngle = prefs.getUChar(key, 180);
-
-            // 한계각 역전 및 최대 각도(180도) 초과 방어
-            if (flexLimitAngle > 180) flexLimitAngle = 180;
-            if (extendLimitAngle >= flexLimitAngle) {
-                extendLimitAngle = 0;
-                flexLimitAngle = 180;
-            }
-
-            // lutSteps를 (flexLimitAngle - extendLimitAngle + 1) 및 [2, MAX_LUT_SIZE] 범위로 강제 정규화
-            lutSteps = (uint16_t)(flexLimitAngle - extendLimitAngle + 1);
-            if (lutSteps < 2) lutSteps = 2;
-            if (lutSteps > MAX_LUT_SIZE) lutSteps = MAX_LUT_SIZE;
-
-            snprintf(key, sizeof(key), "%sadc_ext", nvsPrefix);
-            flexAdcExtend = prefs.getUShort(key, getDefaultFlexAdcExtend());
-
-            snprintf(key, sizeof(key), "%sadc_flx", nvsPrefix);
-            flexAdcFlex = prefs.getUShort(key, getDefaultFlexAdcFlex());
-
-            snprintf(key, sizeof(key), "%sis_cal", nvsPrefix);
-            isCalibrated = prefs.getBool(key, false);
-
-            hasFlexProfile = false;
-            char keyPf[16];
-            snprintf(keyPf, sizeof(keyPf), "%sflx_pf", nvsPrefix);
-            snprintf(key, sizeof(key), "%shas_pf", nvsPrefix);
-            bool loadedHasPf = prefs.getBool(key, false);
-            if (isCalibrated && loadedHasPf && prefs.isKey(keyPf) &&
-                prefs.getBytesLength(keyPf) == sizeof(flexProfileAdc)) {
-                prefs.getBytes(keyPf, flexProfileAdc, sizeof(flexProfileAdc));
-                bool pfValid = true;
-                for (int a = extendLimitAngle; a <= flexLimitAngle; a++) {
-                    if (flexProfileAdc[a] < FLEX_ADC_MIN_VALID || flexProfileAdc[a] > FLEX_ADC_MAX_VALID) {
-                        pfValid = false;
-                        break;
-                    }
-                }
-                if (pfValid && abs((int)flexProfileAdc[extendLimitAngle] - (int)flexProfileAdc[flexLimitAngle]) >= 30) {
-                    bool adcDec = (flexProfileAdc[flexLimitAngle] <= flexProfileAdc[extendLimitAngle]);
-                    for (int a = extendLimitAngle + 1; a <= flexLimitAngle; a++) {
-                        if (adcDec) {
-                            if (flexProfileAdc[a] > flexProfileAdc[a - 1]) flexProfileAdc[a] = flexProfileAdc[a - 1];
-                        } else {
-                            if (flexProfileAdc[a] < flexProfileAdc[a - 1]) flexProfileAdc[a] = flexProfileAdc[a - 1];
-                        }
-                    }
-                    hasFlexProfile = true;
-                }
-            }
-
-            // 로드된 LUT 테이블 값의 안전 범위 클램핑
-            for (uint16_t i = 0; i < lutSteps; i++) {
-                if (angleLut[i] < extendLimitAngle) angleLut[i] = extendLimitAngle;
-                if (angleLut[i] > flexLimitAngle) angleLut[i] = flexLimitAngle;
-            }
-
-            if (!isCalibrated) {
-                generateArccosLut(!hasFlexBase);
-            }
-        } else if (hasFlexBase) {
-            snprintf(key, sizeof(key), "%sadc_ext", nvsPrefix);
-            uint16_t savedBase = prefs.getUShort(key, getDefaultFlexAdcExtend());
-            if (savedBase >= FLEX_ADC_MIN_VALID && savedBase <= FLEX_ADC_MAX_VALID) {
-                flexAdcExtend = savedBase;
-            } else {
-                hasFlexBase = false;
-            }
+        snprintf(key, sizeof(key), "%sver", nvsPrefix);
+        uint8_t ver = prefs.getUChar(key, 0);
+        if (ver != LUT_NVS_VERSION) {
+            Serial.printf("[NVS #%u] 저장된 1:1:1 LUT 없음 (버전=%u) -> 캘리브레이션 필요\n", motorId, ver);
+            return false;
         }
 
-        // 압력 상한 및 pressureCurve 로드 (신규 lutSteps 크기 또는 구형 33점 NVS 호환)
-        snprintf(key, sizeof(key), "%sp_max", nvsPrefix);
-        uint16_t loadedMaxP = prefs.getUShort(key, DEFAULT_PRESSURE_MAX);
-        setPressureMax(loadedMaxP);
+        snprintf(key, sizeof(key), "%sfz_adc", nvsPrefix);
+        flexZeroAdc = prefs.getUShort(key, 0);
+        snprintf(key, sizeof(key), "%sfz_ok", nvsPrefix);
+        hasFlexZero = prefs.getBool(key, false);
 
-        char keyPLut[16];
-        snprintf(keyPLut, sizeof(keyPLut), "%sp_lut", nvsPrefix);
+        snprintf(key, sizeof(key), "%sext_lim", nvsPrefix);
+        extendLimitAngle = prefs.getUChar(key, 0);
+        snprintf(key, sizeof(key), "%sflx_lim", nvsPrefix);
+        flexLimitAngle = prefs.getUChar(key, 0);
+        snprintf(key, sizeof(key), "%sis_cal", nvsPrefix);
+        isCalibrated = prefs.getBool(key, false);
         snprintf(key, sizeof(key), "%sp_cal", nvsPrefix);
-        bool loadedPCal = prefs.getBool(key, false);
-        size_t pLen = prefs.isKey(keyPLut) ? prefs.getBytesLength(keyPLut) : 0;
+        isPressureCalibrated = prefs.getBool(key, false);
+        snprintf(key, sizeof(key), "%sp_max", nvsPrefix);
+        pressureMax = prefs.getUShort(key, DEFAULT_PRESSURE_MAX);
+        snprintf(key, sizeof(key), "%sadc_ext", nvsPrefix);
+        flexAdcExtend = prefs.getUShort(key, 0);
+        snprintf(key, sizeof(key), "%sadc_flx", nvsPrefix);
+        flexAdcFlex = prefs.getUShort(key, 0);
 
-        if (loadedPCal && pLen == sizeof(pressureCurve)) {
-            prefs.getBytes(keyPLut, pressureCurve, sizeof(pressureCurve));
-            snprintf(key, sizeof(key), "%sp_stp", nvsPrefix);
-            uint16_t loadedPSteps = prefs.getUShort(key, lutSteps);
-            pressureLutSteps = (uint16_t)constrain((int)loadedPSteps, 2, MAX_LUT_SIZE);
-            pressureCurve[0] = 0;
-            for (uint16_t j = 1; j < pressureLutSteps; j++) {
-                if (pressureCurve[j] > 4095) pressureCurve[j] = 4095;
-                if (pressureCurve[j] < pressureCurve[j - 1]) {
-                    pressureCurve[j] = pressureCurve[j - 1];
+        if (flexLimitAngle > 180 || flexLimitAngle < 5 || !isCalibrated) {
+            clearAllData();
+            return false;
+        }
+        extendLimitAngle = 0;
+        lutSteps = (uint16_t)flexLimitAngle + 1;
+
+        auto loadArr = [&](const char *suffix, uint16_t *dst) -> bool {
+            char k[16];
+            snprintf(k, sizeof(k), "%s%s", nvsPrefix, suffix);
+            if (!prefs.isKey(k) || prefs.getBytesLength(k) != sizeof(flexProfileUp)) {
+                return false;
+            }
+            prefs.getBytes(k, dst, sizeof(flexProfileUp));
+            return true;
+        };
+
+        if (!loadArr("fp_up", flexProfileUp) ||
+            !loadArr("fp_dn", flexProfileDown) ||
+            !loadArr("aa_up", actualAngleUp) ||
+            !loadArr("aa_dn", actualAngleDown)) {
+            clearAllData();
+            return false;
+        }
+
+        if (isPressureCalibrated) {
+            if (!loadArr("fs_up", fsrLutUp) || !loadArr("fs_dn", fsrLutDown)) {
+                isPressureCalibrated = false;
+            }
+        }
+
+        Serial.printf("[NVS #%u] 1:1:1 양방향 LUT 로드 완료 (0°~%u°, %u단계, FSR=%s, max=%u)\n",
+                      motorId, flexLimitAngle, lutSteps,
+                      isPressureCalibrated ? "완료" : "미보정",
+                      pressureMax);
+        return isFullyReady();
+    }
+
+private:
+    static uint16_t interpolateAtTime(const uint16_t *samples, const uint32_t *timesMs, int count, float targetT) {
+        if (targetT <= (float)timesMs[0]) return samples[0];
+        if (targetT >= (float)timesMs[count - 1]) return samples[count - 1];
+
+        int lo = 0;
+        int hi = count - 1;
+        while (lo + 1 < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if ((float)timesMs[mid] <= targetT) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        uint32_t dt = timesMs[hi] - timesMs[lo];
+        if (dt == 0) return samples[hi];
+        float frac = (targetT - (float)timesMs[lo]) / (float)dt;
+        float val = (1.0f - frac) * (float)samples[lo] + frac * (float)samples[hi];
+        return (uint16_t)constrain((int)roundf(val), 0, 4095);
+    }
+
+    bool extractAndFilterFsrList(
+        const uint16_t *actualAngles,
+        const uint16_t *samples,
+        const uint32_t *timesMs,
+        int count,
+        uint32_t t0,
+        uint16_t peakVal,
+        uint16_t *outFsr,
+        char *errMsg,
+        size_t errMsgLen) const {
+        // 1. 실제 각도의 최솟값/최댓값 탐색
+        uint16_t minAng = actualAngles[0];
+        uint16_t maxAng = actualAngles[0];
+        for (uint16_t n = 1; n < lutSteps; n++) {
+            if (actualAngles[n] < minAng) minAng = actualAngles[n];
+            if (actualAngles[n] > maxAng) maxAng = actualAngles[n];
+        }
+
+        // 2. t = t_0 * (n번째 값 - 최솟값) / (최댓값 - 최솟값) 시점의 FSR 추출
+        for (uint16_t n = 0; n < lutSteps; n++) {
+            float ratio = (maxAng > minAng)
+                              ? ((float)((int)actualAngles[n] - (int)minAng) / (float)(maxAng - minAng))
+                              : ((float)n / (float)(lutSteps - 1));
+            ratio = constrain(ratio, 0.0f, 1.0f);
+            float tn = (float)t0 * ratio;
+            outFsr[n] = interpolateAtTime(samples, timesMs, count, tn);
+        }
+
+        // 3. 과도한 감소(최대치의 15% 초과) 검사 -> 단일 포인트 스파이크가 아니면 재측정 요구
+        float excessiveThresh = max(30.0f, (float)peakVal * FSR_EXCESSIVE_DROP_RATIO);
+        uint16_t runningMax = outFsr[0];
+        for (uint16_t n = 1; n < lutSteps; n++) {
+            if (outFsr[n] > runningMax) {
+                runningMax = outFsr[n];
+            } else {
+                float drop = (float)(runningMax - outFsr[n]);
+                if (drop > excessiveThresh) {
+                    // 직전 1개 값만 비정상적으로 튄 스파이크인지 확인
+                    bool isSingleSpike = (n >= 2 && outFsr[n - 1] == runningMax &&
+                                          (float)((int)outFsr[n - 2] - (int)outFsr[n]) <= excessiveThresh);
+                    if (!isSingleSpike) {
+                        if (errMsg) {
+                            snprintf(errMsg, errMsgLen,
+                                     "FSR 값이 과하게 감소함 (단계 %u: 최고 %u -> %u, 감소폭 %.0f > 허용 %.0f). 다시 측정하세요.",
+                                     n, runningMax, outFsr[n], drop, excessiveThresh);
+                        }
+                        return false;
+                    }
                 }
             }
-            isPressureCalibrated = (pressureCurve[pressureLutSteps - 1] >= MIN_VALID_PRESSURE_MAX);
-        } else if (loadedPCal && pLen == LEGACY_PRESSURE_LUT_SIZE * sizeof(uint16_t)) {
-            uint16_t legacyCurve[LEGACY_PRESSURE_LUT_SIZE];
-            prefs.getBytes(keyPLut, legacyCurve, sizeof(legacyCurve));
-            pressureCurve[0] = 0;
-            for (int j = 1; j < LEGACY_PRESSURE_LUT_SIZE; j++) {
-                uint16_t v = (legacyCurve[j] > 4095) ? 4095 : legacyCurve[j];
-                if (v < pressureCurve[j - 1]) v = pressureCurve[j - 1];
-                pressureCurve[j] = v;
+        }
+
+        // 4. 약간 감소하는 부분 근처에서 튀는 값을 찾아 앞뒤 값의 평균으로 대체
+        for (int pass = 0; pass < 12; pass++) {
+            bool changed = false;
+            for (uint16_t n = 1; n < lutSteps; n++) {
+                if (outFsr[n] < outFsr[n - 1]) {
+                    // n-1(위로 튄 스파이크) vs n(아래로 튄 딥) 중 어느 쪽이 주변 평균에서 더 벗어났는지 판별
+                    float devPrev = -1.0f;
+                    float devCur = -1.0f;
+                    if (n >= 2) {
+                        float avgPrev = 0.5f * ((float)outFsr[n - 2] + (float)outFsr[n]);
+                        devPrev = fabsf((float)outFsr[n - 1] - avgPrev);
+                    }
+                    if (n + 1 < lutSteps) {
+                        float avgCur = 0.5f * ((float)outFsr[n - 1] + (float)outFsr[n + 1]);
+                        devCur = fabsf((float)outFsr[n] - avgCur);
+                    }
+
+                    if (devPrev >= devCur && n >= 2) {
+                        outFsr[n - 1] = (uint16_t)(((uint32_t)outFsr[n - 2] + (uint32_t)outFsr[n]) / 2U);
+                        changed = true;
+                    } else if (n + 1 < lutSteps) {
+                        outFsr[n] = (uint16_t)(((uint32_t)outFsr[n - 1] + (uint32_t)outFsr[n + 1]) / 2U);
+                        changed = true;
+                    }
+                }
             }
-            pressureLutSteps = LEGACY_PRESSURE_LUT_SIZE;
-            isPressureCalibrated = (pressureCurve[LEGACY_PRESSURE_LUT_SIZE - 1] >= MIN_VALID_PRESSURE_MAX);
-        } else {
-            isPressureCalibrated = false;
+            if (!changed) break;
         }
 
-        if (!isPressureCalibrated && pressureMax == 4095) {
-            resetPressureCurve();
+        // 5. 최종 단조 비감소 보장 (역매핑 안정성 확보)
+        outFsr[0] = 0;
+        for (uint16_t n = 1; n < lutSteps; n++) {
+            if (outFsr[n] < outFsr[n - 1]) {
+                outFsr[n] = outFsr[n - 1];
+            }
         }
-        if (!isPressureCalibrated) {
-            pressureLutSteps = 0; // 강제로 lutSteps 크기의 선형 압력 테이블 재구축
-        }
-        resamplePressureCurve(lutSteps);
-        rebuildFlexLut();
-
-        if (hasTbl) {
-            Serial.printf("[NVS #%u] 저장된 %u단계(%u°~%u°) 통합 LUT, 프로파일(%s), 압력(%u단계 %s, max=%u) 로드 완료 (플렉스=%s)\n",
-                          motorId, lutSteps, extendLimitAngle, flexLimitAngle,
-                          hasFlexProfile ? "실측" : "미보유",
-                          pressureLutSteps, isPressureCalibrated ? "보정" : "선형", pressureMax,
-                          isCalibrated ? "성공" : "미보정");
-            return isCalibrated;
-        }
-        Serial.printf("[NVS #%u] 저장된 LUT가 없어 %u단계 arccos 기본값을 사용합니다 (압력=%u단계 %s, max=%u).\n",
-                      motorId, lutSteps, pressureLutSteps,
-                      isPressureCalibrated ? "보정" : "선형", pressureMax);
-        return false;
+        outFsr[lutSteps - 1] = peakVal;
+        return true;
     }
 };
 
