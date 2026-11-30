@@ -29,7 +29,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$listener.Prefixes.Add('http://localhost:8080/');" ^
   "$listener.Start();" ^
   "Write-Host '대시보드 서버 실행 중: http://localhost:8080 (종료: Ctrl+C)';" ^
-  "Write-Host '브라우저 상단 [USB 유선 연결] 버튼을 눌러 ESP32를 선택하세요.';" ^
+  "Write-Host '브라우저 상단 [USB 유선 연결] 버튼을 눌러 아두이노 우노를 선택하세요.';" ^
   "Start-Process 'http://localhost:8080/';" ^
   "try { while ($listener.IsListening) { $ctx = $listener.GetContext(); $res = $ctx.Response; $res.Headers.Add('Cache-Control','no-store'); $res.ContentType = 'text/html; charset=utf-8'; $res.ContentLength64 = $html.Length; $res.OutputStream.Write($html, 0, $html.Length); $res.OutputStream.Close(); } } finally { $listener.Stop(); }"
 

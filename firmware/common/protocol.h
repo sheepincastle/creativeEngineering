@@ -3,8 +3,9 @@
 
 #include <stdint.h>
 
+// [UNO 전환: Wi-Fi SoftAP 비활성화]
 // Wi-Fi SoftAP 채널 (웹 대시보드용 AP 고정 채널)
-#define WIFI_AP_CHANNEL 1
+// #define WIFI_AP_CHANNEL 1
 
 // 구동 모터 및 센서 채널 수 설정
 // - 2: 듀얼 모터 모드 (1번 모터: 바깥쪽 1·2번 마디, 2번 모터: 손날 쪽 3번 마디)

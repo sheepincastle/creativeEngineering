@@ -52,8 +52,8 @@
   let stallSafeDemand = 140;
   let stallCutoffDemand = 150;
   let stallProtectSec = 5.0;
-  let pmax1 = 1500;
-  let pmax2 = 1500;
+  let pmax1 = 400;
+  let pmax2 = 400;
 
   // 실시간 모니터링 상태
   let p1 = 0, fsrRaw1 = 0, flexAdc1 = 0, flexOk1 = false, fext1 = 0, fflx1 = 0, zero1 = 0, pcal1 = false, des1 = 0, desSrv1 = 0, a1 = 0, dem1 = 0, step1 = 0, target1 = 0, ext1 = 0, flx1 = 0, cal1 = false, stall1 = false, dir1 = 1;
@@ -61,7 +61,7 @@
   let isPaused = false;
   let isCalibrating = false;
   let calibWait = true;
-  let calibMsg = 'USB 유선 연결 또는 Wi-Fi(Sixth-Finger-AP) 연결 후 시작하세요.';
+  let calibMsg = '상단 [🔌 USB 유선 연결] 버튼으로 아두이노 우노를 연결하세요.';
 
   // 가상 압력 시뮬레이터 상태 (실행 중일 때만 보드 연동)
   let simP1 = 0;
@@ -114,8 +114,8 @@
   $: boardConnected = isConnected || (usbConnected && usbHandshakeOk);
   $: steps1 = flx1 > 0 ? (flx1 + 1) : 0;
   $: steps2 = flx2 > 0 ? (flx2 + 1) : 0;
-  $: fext1Volt = ((fext1 / 4095) * 3.3).toFixed(2);
-  $: fext2Volt = ((fext2 / 4095) * 3.3).toFixed(2);
+  $: fext1Volt = ((fext1 / 1023) * 5.0).toFixed(2);
+  $: fext2Volt = ((fext2 / 1023) * 5.0).toFixed(2);
   $: hasStall = isSingleMotor ? stall1 : (stall1 || stall2);
   $: pct1 = Math.min(100, Math.round((p1 / Math.max(100, pmax1)) * 100));
   $: pct2 = Math.min(100, Math.round((p2 / Math.max(100, pmax2)) * 100));
@@ -241,7 +241,7 @@
   function toggleSimMode(enabled) {
     if (!isAnyTransportOpen()) {
       isSimMode = false;
-      addLog('warn', '먼저 ESP32에 USB 또는 Wi-Fi로 연결하세요.');
+      addLog('warn', '먼저 아두이노 우노에 USB로 연결하세요.');
       return;
     }
     if (enabled && !isRunning) {
@@ -281,7 +281,7 @@
         clearInterval(usbHandshakeTimer);
         usbHandshakeTimer = null;
       }
-      addLog('info', 'ESP32 USB 통신 핸드셰이크 완료! 실시간 데이터 수신 중입니다.');
+      addLog('info', '아두이노 우노 USB 통신 핸드셰이크 완료! 실시간 데이터 수신 중입니다.');
     }
 
     if (data.type === 'log') {
@@ -397,14 +397,14 @@
   async function resetEsp32ViaUsb() {
     if (!usbPort || !usbConnected) return;
     try {
-      addLog('warn', 'ESP32 하드웨어 리셋(EN 펄스)을 전송합니다...');
+      addLog('warn', '아두이노 우노 하드웨어 리셋(DTR 펄스)을 전송합니다...');
       usbHandshakeOk = false;
-      await usbPort.setSignals({ dataTerminalReady: false, requestToSend: true });
+      await usbPort.setSignals({ dataTerminalReady: true, requestToSend: true });
       await new Promise((r) => setTimeout(r, 120));
       await usbPort.setSignals({ dataTerminalReady: false, requestToSend: false });
       startUsbHandshakePoller();
     } catch (e) {
-      addLog('err', 'ESP32 리셋 실패: ' + e.message);
+      addLog('err', '아두이노 우노 리셋 실패: ' + e.message);
     }
   }
 
@@ -419,10 +419,10 @@
       }
       tries++;
       sendUsbPacket(JSON.stringify({ cmd: 'get_config' }));
-      if (tries === 8) {
-        addLog('warn', 'ESP32 응답 대기 중... 보드가 멈춰 있다면 상단 [🔄 보드 리셋] 또는 ESP32의 EN 버튼을 눌러보세요.');
+      if (tries === 4) {
+        addLog('warn', '아두이노 우노 응답 대기 중... 보드가 멈춰 있다면 상단 [🔄 보드 리셋] 또는 우노의 RESET 버튼을 눌러보세요.');
       }
-    }, 450);
+    }, 1500);
   }
 
   async function readUsbLoop(port) {
@@ -492,14 +492,14 @@
     isSimMode = false;
     usbWriteQueue = Promise.resolve();
     usbWriter = port.writable ? port.writable.getWriter() : null;
-    addLog('info', 'USB 시리얼 포트(115200bps) 열림 -> ESP32와 핸드셰이크 시도 중...');
+    addLog('info', 'USB 시리얼 포트(115200bps) 열림 -> 아두이노 우노와 핸드셰이크 시도 중...');
 
     readUsbLoop(port);
     startUsbHandshakePoller();
 
     if (usbKeepAliveTimer) clearInterval(usbKeepAliveTimer);
     usbKeepAliveTimer = setInterval(() => {
-      if (usbConnected) sendUsbPacket(JSON.stringify({ cmd: 'ping' }));
+      if (usbConnected && usbHandshakeOk) sendUsbPacket(JSON.stringify({ cmd: 'ping' }));
     }, 2000);
   }
 
@@ -579,41 +579,45 @@
 
   function connectWs() {
     if (usbConnected) return;
-    if (isLocalDashboardOrigin()) {
-      addLog('info', '로컬 대시보드 모드입니다. 상단 [🔌 USB 유선 연결] 버튼을 눌러 ESP32를 연결하세요 (PlatformIO 모니터는 먼저 닫아야 합니다).');
-      return;
-    }
+    // [UNO 전환: Wi-Fi WebSocket 비활성화 — USB Web Serial 전용 모드]
+    addLog('info', '아두이노 우노(USB 전용) 로컬 대시보드 모드입니다. 상단 [🔌 USB 유선 연결] 버튼을 눌러 보드를 연결하세요 (PlatformIO 모니터는 먼저 닫아야 합니다).');
+    return;
 
-    const host = window.location.hostname || '192.168.4.1';
-    ws = new WebSocket(`ws://${host}/ws`);
-
-    ws.onopen = () => {
-      isConnected = true;
-      isSimMode = false;
-      addLog('info', `ESP32 Wi-Fi 웹소켓(ws://${host}/ws)에 연결되었습니다.`);
-      sendCmd('get_config');
-    };
-
-    ws.onclose = () => {
-      if (simTrailingTimer) {
-        clearTimeout(simTrailingTimer);
-        simTrailingTimer = null;
-      }
-      const wasConnected = isConnected;
-      isConnected = false;
-      if (wasConnected) isSimMode = false;
-      if (usbConnected) return;
-      if (wasConnected) {
-        addLog('err', '웹소켓 연결이 끊어졌습니다. 1.5초 후 재연결합니다...');
-      }
-      wsReconnectTimer = setTimeout(connectWs, 1500);
-    };
-
-    ws.onmessage = (evt) => {
-      try {
-        handleIncomingPayload(JSON.parse(evt.data));
-      } catch (e) {}
-    };
+    // if (isLocalDashboardOrigin()) {
+    //   addLog('info', '로컬 대시보드 모드입니다. 상단 [🔌 USB 유선 연결] 버튼을 눌러 ESP32를 연결하세요 (PlatformIO 모니터는 먼저 닫아야 합니다).');
+    //   return;
+    // }
+    //
+    // const host = window.location.hostname || '192.168.4.1';
+    // ws = new WebSocket(`ws://${host}/ws`);
+    //
+    // ws.onopen = () => {
+    //   isConnected = true;
+    //   isSimMode = false;
+    //   addLog('info', `ESP32 Wi-Fi 웹소켓(ws://${host}/ws)에 연결되었습니다.`);
+    //   sendCmd('get_config');
+    // };
+    //
+    // ws.onclose = () => {
+    //   if (simTrailingTimer) {
+    //     clearTimeout(simTrailingTimer);
+    //     simTrailingTimer = null;
+    //   }
+    //   const wasConnected = isConnected;
+    //   isConnected = false;
+    //   if (wasConnected) isSimMode = false;
+    //   if (usbConnected) return;
+    //   if (wasConnected) {
+    //     addLog('err', '웹소켓 연결이 끊어졌습니다. 1.5초 후 재연결합니다...');
+    //   }
+    //   wsReconnectTimer = setTimeout(connectWs, 1500);
+    // };
+    //
+    // ws.onmessage = (evt) => {
+    //   try {
+    //     handleIncomingPayload(JSON.parse(evt.data));
+    //   } catch (e) {}
+    // };
   }
 
   function sendCmd(cmd, payload = {}) {
@@ -623,7 +627,7 @@
     } else if (usbConnected) {
       sendUsbPacket(packet);
     } else {
-      addLog('warn', `[미연결] 명령(${cmd})을 보낼 수 없습니다. 먼저 상단 [🔌 USB 유선 연결] 또는 Wi-Fi로 ESP32에 연결하세요.`);
+      addLog('warn', `[미연결] 명령(${cmd})을 보낼 수 없습니다. 먼저 상단 [🔌 USB 유선 연결]로 아두이노 우노에 연결하세요.`);
     }
   }
 
@@ -688,11 +692,11 @@
         <div class="status-dot" class:online={boardConnected} class:sim={usbConnected && !usbHandshakeOk}></div>
         <span>
           {#if usbConnected && usbHandshakeOk}
-            ESP32 USB 연결됨
+            Uno USB 연결됨
           {:else if usbConnected}
             USB 응답 대기중...
           {:else if isConnected}
-            ESP32 Wi-Fi 연결됨
+            Wi-Fi 연결됨
           {:else}
             보드 미연결
           {/if}
@@ -702,7 +706,7 @@
         {usbConnected ? '🔌 USB 해제' : '🔌 USB 유선 연결'}
       </button>
       {#if usbConnected}
-        <button class="btn" on:click={resetEsp32ViaUsb} title="ESP32 보드 재시작 (EN 핀 리셋)">
+        <button class="btn" on:click={resetEsp32ViaUsb} title="아두이노 우노 재시작 (DTR 리셋)">
           🔄 보드 리셋
         </button>
       {/if}
@@ -736,8 +740,8 @@
           </div>
           <div class="calib-banner-sub">
             {isCalibrating
-              ? '중단하려면 보드의 BOOT 버튼 또는 우측 [중단] 버튼을 누르세요.'
-              : 'ESP32 보드의 BOOT(GPIO 0) 버튼 또는 우측 [다음 단계 진행] 버튼을 누르면 1초 뒤 시작됩니다.'}
+              ? '중단하려면 확장 보드의 버튼(D2) 또는 우측 [중단] 버튼을 누르세요.'
+              : '아두이노 우노 확장 보드의 버튼(D2) 또는 우측 [다음 단계 진행] 버튼을 누르면 1초 뒤 시작됩니다.'}
           </div>
         </div>
         <div class="banner-actions">
@@ -747,11 +751,11 @@
             </button>
           {:else}
             <button class="btn btn-accent" disabled={!boardConnected} on:click={() => sendCmd('confirm_boot')}>
-              🔘 다음 단계 진행 (BOOT)
+              🔘 다음 단계 진행 (D2)
             </button>
             {#if nvsReady && systemState !== 5}
               <button class="btn btn-primary" disabled={!boardConnected} on:click={() => sendCmd('use_saved_nvs')}>
-                ⚡ 저장된 NVS LUT로 실행 대기
+                ⚡ 저장된 EEPROM LUT로 실행 대기
               </button>
             {/if}
           {/if}
@@ -783,7 +787,7 @@
     <div class="pill">
       <span>1:1:1 LUT 상태</span>
       {#if nvsReady}
-        <strong class="ok">✅ 보정 완료 (NVS)</strong>
+        <strong class="ok">✅ 보정 완료 (EEPROM)</strong>
       {:else if cal1 || cal2}
         <strong class="warn">⚠️ 일부 완료</strong>
       {:else}
@@ -927,14 +931,14 @@
             <span>1번 가상 FSR: <strong>{simP1}</strong> / {pmax1}</span>
             <label>물체 접촉: <input type="checkbox" bind:checked={simBlock1} disabled={!isRunning} on:change={onSimInput} /></label>
           </div>
-          <input type="range" min="0" max={pmax1} step="10" bind:value={simP1} disabled={!isRunning} on:input={onSimInput} />
+          <input type="range" min="0" max={pmax1} step="2" bind:value={simP1} disabled={!isRunning} on:input={onSimInput} />
         </div>
         <div class:dimmed={isSingleMotor}>
           <div class="range-info">
             <span>2번 가상 FSR: <strong>{simP2}</strong> / {pmax2}</span>
             <label>물체 접촉: <input type="checkbox" bind:checked={simBlock2} disabled={!isRunning || isSingleMotor} on:change={onSimInput} /></label>
           </div>
-          <input type="range" min="0" max={pmax2} step="10" bind:value={simP2} disabled={!isRunning || isSingleMotor} on:input={onSimInput} />
+          <input type="range" min="0" max={pmax2} step="2" bind:value={simP2} disabled={!isRunning || isSingleMotor} on:input={onSimInput} />
         </div>
       </div>
     </div>
@@ -944,7 +948,7 @@
   {#if activeTab === 'params'}
     <section class="card">
       <div class="card-head">
-        <h2>캘리브레이션 단계 제어 & NVS 관리</h2>
+        <h2>캘리브레이션 단계 제어 & EEPROM 관리</h2>
         <span class="tag">1:1:1 양방향 LUT 자동 저장</span>
       </div>
       <div class="btn-grid">
@@ -970,7 +974,7 @@
           ⚡ [6단계] 실행 대기로 이동
         </button>
         <button class="btn btn-primary btn-full" disabled={!boardConnected || isCalibrating} on:click={() => sendCmd('save_nvs')}>
-          💾 모든 파라미터 및 1:1:1 LUT NVS 영구 저장
+          💾 모든 파라미터 및 1:1:1 LUT EEPROM 영구 저장
         </button>
       </div>
     </section>
