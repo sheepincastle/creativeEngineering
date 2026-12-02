@@ -232,6 +232,16 @@ public:
     return (onStepCheckAbort && onStepCheckAbort());
   }
 
+  __attribute__((noinline)) static void stepServoToZero(Servo &servo, int curAngle) {
+    while (curAngle > 0) {
+      curAngle = (curAngle > 20) ? (curAngle - 20) : 0;
+      servo.write(curAngle);
+      delay(80);
+    }
+    servo.write(0);
+    delay(80);
+  }
+
   __attribute__((noinline)) static void smoothDeciProfileInPlace(uint16_t *arr, int maxIdx) {
     if (maxIdx < 2) return;
     uint16_t origPrev2 = 0;
@@ -289,7 +299,7 @@ public:
       int16_t prevDelta = (int16_t)((int)g_calibScratch[angle - 1] - (int)startDeci);
       if (onProgress) onProgress((uint8_t)angle, true, 180, prevDelta);
       if (waitWithAbortCheck(CALIB_SWEEP_STEP_MS, onStepCheckAbort)) {
-        servo.write(0);
+        stepServoToZero(servo, angle);
         if (outErrP) *outErrP = PSTR("상승 스윕 취소");
         return false;
       }
@@ -327,7 +337,7 @@ public:
     }
 
     if (maxAbsDelta < MIN_TOTAL_FLEX_SPAN_DECI) {
-      servo.write(0);
+      stepServoToZero(servo, stoppedAngle);
       if (outErrP) *outErrP = PSTR("스윕 변화폭 부족(<0.5 ADC)");
       return false;
     }
@@ -379,7 +389,7 @@ public:
         int16_t curDelta = (angle < (int)detectedMax) ? (int16_t)((int)prevDownDeci - (int)startDeci) : 0;
         if (onProgress) onProgress((uint8_t)min(angle, (int)detectedMax), false, detectedMax, curDelta);
         if (waitWithAbortCheck(CALIB_SWEEP_STEP_MS, onStepCheckAbort)) {
-          servo.write(0);
+          stepServoToZero(servo, angle);
           if (outErrP) *outErrP = PSTR("하강 스윕 취소");
           return false;
         }

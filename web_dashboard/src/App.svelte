@@ -282,6 +282,7 @@
         usbHandshakeTimer = null;
       }
       addLog('info', '아두이노 우노 USB 통신 핸드셰이크 완료! 실시간 데이터 수신 중입니다.');
+      sendUsbPacket(JSON.stringify({ cmd: 'get_config' }));
     }
 
     if (data.type === 'log') {
@@ -741,7 +742,9 @@
           <div class="calib-banner-sub">
             {isCalibrating
               ? '중단하려면 확장 보드의 버튼(D2) 또는 우측 [중단] 버튼을 누르세요.'
-              : '아두이노 우노 확장 보드의 버튼(D2) 또는 우측 [다음 단계 진행] 버튼을 누르면 1초 뒤 시작됩니다.'}
+              : (nvsReady && systemState !== 5
+                  ? '아두이노 우노 확장 보드의 버튼(D2) 또는 우측 [다음 단계 진행] 버튼을 누르면 1초 뒤 시작됩니다. (D2 1.5초 길게 누름: 저장된 EEPROM LUT로 바로 이동)'
+                  : '아두이노 우노 확장 보드의 버튼(D2) 또는 우측 [다음 단계 진행] 버튼을 누르면 1초 뒤 시작됩니다.')}
           </div>
         </div>
         <div class="banner-actions">

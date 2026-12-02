@@ -90,6 +90,10 @@ static inline float clampF32(float v, float lo, float hi) {
 #define DEFAULT_STALL_CUTOFF 150      // 과부하 감지 커트라인 기본 요구치 (150도)
 #define DEFAULT_STALL_SAFE_HOLD 140   // 과부하 시 안전 유지 기본 요구치 (140도)
 #define BTN_DEBOUNCE_MS 250           // 버튼 채터링 방지 디바운스 시간 (250ms)
+#define BTN_LONG_PRESS_MS 1500        // D2 1.5초 이상 길게 누름: 저장된 EEPROM LUT 실행 대기 점프
+#define SERVO_RETURN_STEP_DEG 20      // 0° 복귀 시 1회 점진 감소 각도 (20°)
+#define SERVO_RETURN_STEP_MS 80       // 20° 점진 복귀 스텝 간격 (80ms)
+#define SERVO_ZERO_SETTLE_MS 100      // 0° 도달 후 최종 안정화 대기 시간 (100ms)
 #define TELEMETRY_INTERVAL_MS 100     // USB 웹 시리얼 실시간 데이터 전송 주기 (10Hz)
 
 // EEPROM 주소 맵 (총 1,024 Bytes 중 429 Bytes 사용)
@@ -200,7 +204,7 @@ bool webSimBlock[NUM_MOTORS] = {false};
 // USB 시리얼 통신 상태 (소형 버퍼, 힙 할당 없음)
 bool usbSerialClientActive = false;
 unsigned long lastUsbClientSeenMs = 0;
-char serialRxBuf[96] = "";
+char serialRxBuf[128] = "";
 uint8_t serialRxLen = 0;
 bool serialRxOverflow = false;
 bool serialRxLineReady = false;
@@ -263,7 +267,11 @@ void captureSerialRxBytes() {
 __attribute__((noinline)) void txRaw(const char *buf, size_t len, bool allowTick) {
   size_t pos = 0;
   while (pos < len) {
-    captureSerialRxBytes();
+    if (allowTick) {
+      pollUsbSerialCommands();
+    } else {
+      captureSerialRxBytes();
+    }
     int avail = Serial.availableForWrite();
     if (avail > 0) {
       size_t chunk = (size_t)avail;
@@ -487,9 +495,41 @@ void resetWebSimState() {
 }
 
 /**
- * @brief 모든 서보를 0도로 안전하게 복귀
+ * @brief 모든 서보를 0도로 안전하게 복귀 (기본값: 20°씩 점진적 복귀)
  */
-__attribute__((noinline)) void setAllServosZero() {
+__attribute__((noinline)) void setAllServosZero(bool gradual = true) {
+  if (gradual) {
+    bool anyMoved = false;
+    while (true) {
+      bool stepMoved = false;
+      for (int i = 0; i < NUM_MOTORS; i++) {
+        if (servoTargetAngle[i] > 0) {
+          servoTargetAngle[i] = (servoTargetAngle[i] > SERVO_RETURN_STEP_DEG)
+                                    ? (uint8_t)(servoTargetAngle[i] - SERVO_RETURN_STEP_DEG)
+                                    : 0;
+          if (fingerServo[i].attached()) {
+            fingerServo[i].write(servoTargetAngle[i]);
+          }
+          stepMoved = true;
+          anyMoved = true;
+        }
+      }
+      if (!stepMoved) break;
+      unsigned long waitStart = millis();
+      while (millis() - waitStart < SERVO_RETURN_STEP_MS) {
+        serviceTransports();
+        delay(5);
+      }
+    }
+    if (anyMoved) {
+      unsigned long settleStart = millis();
+      while (millis() - settleStart < SERVO_ZERO_SETTLE_MS) {
+        serviceTransports();
+        delay(5);
+      }
+    }
+  }
+
   for (int i = 0; i < NUM_MOTORS; i++) {
     servoTargetAngle[i] = 0;
     desiredServoAngle[i] = 0;
@@ -501,7 +541,9 @@ __attribute__((noinline)) void setAllServosZero() {
     isStallProtected[i] = false;
     isFlexingDir[i] = false;
     prevDirPressure[i] = 0;
-    fingerServo[i].write(0);
+    if (fingerServo[i].attached()) {
+      fingerServo[i].write(0);
+    }
   }
 }
 
@@ -574,7 +616,9 @@ __attribute__((noinline)) void updateStateStatusMessage() {
   msgClear();
   switch (systemState) {
   case STATE_WAIT_ZERO:
-    msgStrP(PSTR("[1/6] 영점 대기 (서보0°, D2/웹)"));
+    msgStrP(allMotorsReady()
+                ? PSTR("[1/6] 영점 대기 (D2짧게:보정 / 길게:LUT로드)")
+                : PSTR("[1/6] 영점 대기 (서보0°, D2/웹)"));
     break;
   case STATE_WAIT_M2_SWEEP:
     msgStrP(PSTR("[2/6] 2번 모터 탐색 대기"));
@@ -602,13 +646,12 @@ __attribute__((noinline)) void updateStateStatusMessage() {
 __attribute__((noinline)) void togglePauseState() {
   isPaused = !isPaused;
   if (isPaused) {
-    setAllServosZero();
-    delay(150);
+    setAllServosZero(true);
     for (int i = 0; i < NUM_MOTORS; i++) {
       fingerServo[i].detach();
     }
     digitalWrite(STATUS_LED_PIN, LOW);
-    logMsgP(PSTR("warn"), PSTR("[LOCK] 일시정지/잠금 (서보 0° 복귀 및 토크 해제)"));
+    logMsgP(PSTR("warn"), PSTR("[LOCK] 일시정지/잠금 (20°씩 점진 0° 복귀 및 토크 해제)"));
   } else {
     for (int i = 0; i < NUM_MOTORS; i++) {
       fingerServo[i].attach(SERVO_PINS[i], SERVO_MIN_US, SERVO_MAX_US);
@@ -620,26 +663,50 @@ __attribute__((noinline)) void togglePauseState() {
   }
 }
 
+enum BootBtnEvent : uint8_t {
+  BTN_EVT_NONE = 0,
+  BTN_EVT_SHORT = 1,
+  BTN_EVT_LONG = 2
+};
+
 /**
- * @brief 물리 버튼(D2) 눌림 감지 (디바운스 + 릴리즈 대기)
+ * @brief 물리 버튼(D2) 눌림 감지 (디바운스 + 릴리즈 대기, 선택적 1.5초 롱프레스)
  */
-__attribute__((noinline)) bool consumeBootButtonPress() {
+__attribute__((noinline)) BootBtnEvent pollBootButtonEvent(bool allowLongPress) {
   bool reading = (digitalRead(BOOT_BTN_PIN) == HIGH);
   unsigned long now = millis();
   if (!reading && lastBtnState && (now - lastBtnPressTime > BTN_DEBOUNCE_MS)) {
     delay(30);
     if (digitalRead(BOOT_BTN_PIN) == LOW) {
+      unsigned long pressStart = millis();
+      bool isLong = false;
       while (digitalRead(BOOT_BTN_PIN) == LOW) {
+        if (allowLongPress && !isLong && (millis() - pressStart >= BTN_LONG_PRESS_MS)) {
+          isLong = true;
+          for (uint8_t k = 0; k < 2; k++) {
+            digitalWrite(STATUS_LED_PIN, LOW);
+            delay(60);
+            digitalWrite(STATUS_LED_PIN, HIGH);
+            delay(60);
+          }
+        }
         serviceTransports();
         delay(10);
       }
       lastBtnPressTime = millis();
       lastBtnState = HIGH;
-      return true;
+      return isLong ? BTN_EVT_LONG : BTN_EVT_SHORT;
     }
   }
   lastBtnState = reading;
-  return false;
+  return BTN_EVT_NONE;
+}
+
+/**
+ * @brief 물리 버튼(D2) 단발 눌림 감지 (디바운스 + 릴리즈 대기)
+ */
+bool consumeBootButtonPress() {
+  return pollBootButtonEvent(false) != BTN_EVT_NONE;
 }
 
 /**
@@ -1568,7 +1635,7 @@ __attribute__((noinline)) void executeCommandLine(const char *line, bool isJson)
       if (systemState != STATE_RUNNING) {
         logMsgP(PSTR("warn"), PSTR("[SIM] 실행 모드(6단계) 진입 후 사용 가능합니다."));
         webSimEnabled = false;
-        broadcastConfig();
+        configSyncRequested = true;
         return;
       }
       long pVal = 0;
@@ -1598,9 +1665,12 @@ __attribute__((noinline)) void executeCommandLine(const char *line, bool isJson)
  * @brief USB 시리얼 명령 처리
  */
 void pollUsbSerialCommands() {
+  static bool inRxDispatch = false;
+  if (inRxDispatch) return;
   captureSerialRxBytes();
   if (!serialRxLineReady) return;
 
+  inRxDispatch = true;
   char *start = serialRxBuf;
   while (*start == ' ' || *start == '\t') start++;
   size_t len = strlen(start);
@@ -1610,6 +1680,7 @@ void pollUsbSerialCommands() {
   }
   serialRxLen = 0;
   serialRxLineReady = false;
+  inRxDispatch = false;
 }
 
 // [UNO 전환: WebSocket 콜백 비활성화]
@@ -1653,7 +1724,7 @@ void setup() {
     // fingerServo[i].setPeriodHertz(50);
     fingerServo[i].attach(SERVO_PINS[i], SERVO_MIN_US, SERVO_MAX_US);
   }
-  setAllServosZero();
+  setAllServosZero(false);
 
   bool hasSaved = loadSettings();
 
@@ -1947,6 +2018,8 @@ void loop() {
       updateStateStatusMessage();
       logMsgP(PSTR("info"), PSTR("[EEPROM] 저장된 LUT 확인 -> 실행 대기 이동"));
     } else {
+      msgClear();
+      msgStrP(PSTR("[안내] 저장된 EEPROM LUT 없음 (1단계 진행 필요)"));
       logMsgP(PSTR("warn"), PSTR("[EEPROM] 저장된 LUT 없음"));
     }
     broadcastConfig();
@@ -1971,7 +2044,10 @@ void loop() {
   }
 
   if (systemState != STATE_RUNNING) {
-    if (consumeBootButtonPress() || webBootConfirmRequested) {
+    BootBtnEvent btnEvt = pollBootButtonEvent(systemState != STATE_WAIT_RUN);
+    if (btnEvt == BTN_EVT_LONG) {
+      useSavedNvsRequested = true;
+    } else if (btnEvt == BTN_EVT_SHORT || webBootConfirmRequested) {
       webBootConfirmRequested = false;
       handleBootConfirmInWaitState();
       return;
